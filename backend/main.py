@@ -1002,10 +1002,21 @@ async def list_publish_jobs() -> dict[str, Any]:
 
 @app.get("/api/publish/jobs/{job_id}")
 async def get_publish_job(job_id: str) -> dict[str, Any]:
-    job = auto_publisher.get_job(job_id)
-    if job is None:
+    job_data = auto_publisher.get_job_serialized(job_id)
+    if job_data is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
-    return {"job": job.model_dump()}
+    return {"job": job_data}
+
+
+@app.post("/api/publish/jobs/cleanup")
+async def cleanup_publish_jobs() -> dict[str, Any]:
+    """Remove failed or expired video jobs and clean temporary files older than 2 hours."""
+    removed = auto_publisher.cleanup_failed_or_expired_jobs()
+    return {
+        "status": "ok",
+        "removed": removed,
+        "jobs": auto_publisher.list_jobs(),
+    }
 
 
 @app.patch("/api/publish/jobs/{job_id}")

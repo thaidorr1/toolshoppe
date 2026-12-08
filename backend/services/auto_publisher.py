@@ -20,6 +20,7 @@ from backend.config import settings
 from backend.services.extension_bridge import extension_bridge
 from backend.services.shopee_client import shopee_client
 from backend.services.video_generator import (
+    CONTENT_ANGLES,
     DEFAULT_TARGET_DURATION,
     DEFAULT_VOICE,
     clamp_target_duration,
@@ -319,16 +320,66 @@ class AutoPublisherService:
             except Exception as exc:
                 logger.warning("Video cleanup loop error: %s", exc)
 
+    def _serialize_job(self, job: PublishJob) -> dict[str, Any]:
+        """Serialize PublishJob with live disk existence, file size, content angle label, and 2h expiry countdown."""
+        data = job.model_dump()
+        retention = int(settings.VIDEO_RETENTION_SECONDS or 7200)
+        video_exists = False
+        file_size = int(job.file_size_bytes or 0)
+        expires_at_iso: str | None = None
+        remaining_seconds = 0
+
+        if job.video_path:
+            vp = Path(job.video_path)
+            if vp.is_file():
+                try:
+                    stat = vp.stat()
+                    video_exists = True
+                    file_size = stat.st_size
+                    exp_ts = stat.st_mtime + retention
+                    expires_at_iso = datetime.fromtimestamp(exp_ts, tz=timezone.utc).isoformat()
+                    remaining_seconds = max(0, int(round(exp_ts - time.time())))
+                except OSError:
+                    video_exists = False
+
+        angle_info = CONTENT_ANGLES.get(job.content_angle) or {}
+        data["video_exists"] = video_exists
+        data["file_size_bytes"] = file_size
+        data["expires_at"] = expires_at_iso
+        data["remaining_seconds"] = remaining_seconds
+        data["content_angle_label"] = angle_info.get("label") or job.content_angle
+        return data
+
     def list_jobs(self) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for jid in reversed(self._job_order):
             job = self._jobs.get(jid)
             if job is not None:
-                result.append(job.model_dump())
+                result.append(self._serialize_job(job))
         return result
 
     def get_job(self, job_id: str) -> PublishJob | None:
         return self._jobs.get(job_id)
+
+    def get_job_serialized(self, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get(job_id)
+        return self._serialize_job(job) if job is not None else None
+
+    def cleanup_failed_or_expired_jobs(self) -> int:
+        """Remove failed jobs and jobs whose temporary .mp4 file has expired or no longer exists."""
+        cleanup_old_videos()
+        to_remove: list[str] = []
+        for jid, job in list(self._jobs.items()):
+            if job.status == "failed":
+                to_remove.append(jid)
+                continue
+            if job.status in ("ready", "published"):
+                vp = Path(job.video_path) if job.video_path else None
+                if vp is None or not vp.is_file():
+                    to_remove.append(jid)
+        for jid in to_remove:
+            self.delete_job(jid)
+        return len(to_remove)
 
     def update_job(self, job_id: str, updates: dict[str, Any]) -> PublishJob | None:
         job = self._jobs.get(job_id)
