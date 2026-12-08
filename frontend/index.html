@@ -69,6 +69,19 @@
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
+          id="btn-open-video-studio-header"
+          title="Mở bảng điều khiển Tạo & Đăng Video Affiliate Hàng Loạt"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white shadow-xs transition"
+        >
+          <i data-lucide="clapperboard" class="w-3.5 h-3.5 text-orange-400"></i>
+          <span>Xưởng Video</span>
+          <span
+            id="header-video-cart-badge"
+            class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-shopee-500 text-white"
+          >0</span>
+        </button>
+        <button
+          type="button"
           id="btn-shopee-login"
           title="Nạp chuỗi Cookie Shopee Affiliate của bạn để tìm kiếm và xuất Excel 6 link rút gọn s.shopee.vn"
           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-600 hover:to-red-700 text-white shadow-xs transition disabled:opacity-60 disabled:cursor-not-allowed"
@@ -555,6 +568,14 @@
           >
             Đặt lại bộ lọc
           </button>
+          <button
+            type="button"
+            id="btn-select-page-video"
+            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-orange-50 hover:bg-orange-100 text-shopee-700 border border-orange-200 font-semibold transition"
+          >
+            <i data-lucide="list-plus" class="w-3.5 h-3.5"></i>
+            <span>+ Chọn trang này vào Video</span>
+          </button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <div class="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5">
@@ -867,6 +888,395 @@
           <p class="text-[11px] text-slate-500 text-center">
             Nếu chưa nạp Cookie, bạn vẫn có thể tìm kiếm (dùng phiên máy chủ) và bấm <strong>Copy Link gốc</strong> ở từng sản phẩm.
           </p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Multi-Session Video Queue Toolbar -->
+  <div
+    id="video-floating-bar"
+    class="hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl border border-slate-700/80 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+  >
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-orange-500 to-red-600 flex items-center justify-center shrink-0 shadow-sm">
+        <i data-lucide="video" class="w-4 h-4 text-white"></i>
+      </div>
+      <div class="min-w-0">
+        <p class="text-xs sm:text-sm font-bold truncate">
+          Đã chọn <span id="floating-cart-count" class="text-orange-400">0</span> sản phẩm vào hàng đợi Video
+        </p>
+        <p class="text-[11px] text-slate-300 truncate">
+          Lưu tự động qua nhiều từ khóa tìm kiếm (localStorage)
+        </p>
+      </div>
+    </div>
+    <div class="flex items-center gap-2 shrink-0">
+      <button
+        type="button"
+        id="btn-clear-video-cart"
+        class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition"
+      >
+        Xóa giỏ
+      </button>
+      <button
+        type="button"
+        id="btn-open-video-studio"
+        class="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-600 hover:to-red-700 text-white text-xs sm:text-sm font-bold shadow-md transition whitespace-nowrap"
+      >
+        <i data-lucide="sparkles" class="w-4 h-4"></i>
+        <span id="btn-open-video-studio-label">Tạo &amp; Đăng Video Hàng Loạt (0 sản phẩm)</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Batch Video Creation & Multi-Channel Auto-Publish Modal -->
+  <div
+    id="video-studio-modal"
+    class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto"
+  >
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden my-auto">
+      <!-- Modal Header -->
+      <div class="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0 bg-slate-50/70">
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-orange-500 to-red-600 text-white flex items-center justify-center shadow-xs shrink-0">
+            <i data-lucide="clapperboard" class="w-4 h-4"></i>
+          </div>
+          <div class="min-w-0">
+            <h3 class="text-sm sm:text-base font-bold text-slate-900 truncate">
+              Quản lý Tạo &amp; Đăng Video Hàng Loạt
+            </h3>
+            <p class="text-[11px] text-slate-500 truncate">
+              AI viết kịch bản + Voiceover Tiếng Việt + Dựng MP4 1080x1920 + Đăng đa kênh TikTok / Shopee Video / Facebook Reels
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          id="btn-close-video-studio"
+          class="text-slate-400 hover:text-slate-700 p-1.5 rounded-lg hover:bg-slate-200/70 transition shrink-0"
+        >
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <!-- Modal Tabs -->
+      <div class="px-4 sm:px-6 pt-3 border-b border-slate-200 flex items-center gap-2 shrink-0 bg-white">
+        <button
+          type="button"
+          id="tab-btn-studio-queue"
+          class="px-3.5 py-2 text-xs sm:text-sm font-bold border-b-2 border-shopee-500 text-shopee-600 transition"
+        >
+          1. Giỏ sản phẩm &amp; Cấu hình (<span id="tab-queue-count">0</span>)
+        </button>
+        <button
+          type="button"
+          id="tab-btn-studio-jobs"
+          class="px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 transition"
+        >
+          2. Tiến độ, Xem trước &amp; Đăng (<span id="tab-jobs-count">0</span>)
+        </button>
+      </div>
+
+      <!-- Modal Scrollable Content -->
+      <div class="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+        <!-- TAB 1: Cart & Generation Settings -->
+        <div id="tab-panel-studio-queue" class="space-y-5">
+          <!-- Config Grid -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <!-- Left: Voice, Mode, SubID -->
+            <div class="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3 text-xs">
+              <p class="font-bold text-slate-900 flex items-center gap-1.5">
+                <i data-lucide="sliders-horizontal" class="w-4 h-4 text-shopee-500"></i>
+                Cấu hình dựng Video AI (1080x1920 • 30fps)
+              </p>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label for="studio-voice-select" class="block font-semibold text-slate-700 mb-1">Giọng đọc tiếng Việt:</label>
+                  <select
+                    id="studio-voice-select"
+                    class="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+                  >
+                    <option value="vi-VN-HoaiMyNeural" selected>Nữ — Hoài My (Truyền cảm)</option>
+                    <option value="vi-VN-NamMinhNeural">Nam — Nam Minh (Rõ ràng)</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="studio-subid-input" class="block font-semibold text-slate-700 mb-1">SubID gắn vào link s.shopee.vn:</label>
+                  <input
+                    id="studio-subid-input"
+                    type="text"
+                    placeholder="VD: tiktok_batch1"
+                    class="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+                  />
+                </div>
+              </div>
+
+              <div class="space-y-1.5">
+                <p class="font-semibold text-slate-700">Thời lượng video mong muốn (tối đa 3 phút):</p>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button type="button" class="studio-duration-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-seconds="15">15 giây</button>
+                  <button type="button" class="studio-duration-preset px-2.5 py-1.5 rounded-lg border border-shopee-500 bg-shopee-50 text-shopee-700 font-bold transition" data-seconds="30">30 giây (Mặc định)</button>
+                  <button type="button" class="studio-duration-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-seconds="45">45 giây</button>
+                  <button type="button" class="studio-duration-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-seconds="60">1 phút (60s)</button>
+                  <button type="button" class="studio-duration-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-seconds="90">1.5 phút (90s)</button>
+                </div>
+                <div class="flex items-center gap-2 pt-1">
+                  <input
+                    id="studio-duration-input"
+                    type="number"
+                    min="10"
+                    max="180"
+                    step="1"
+                    value="30"
+                    class="w-24 px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+                  />
+                  <select
+                    id="studio-duration-unit"
+                    class="px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+                  >
+                    <option value="seconds" selected>Giây (10–180s)</option>
+                    <option value="minutes">Phút (tối đa 3 phút)</option>
+                  </select>
+                  <span id="studio-duration-hint" class="text-[11px] text-slate-500">≈ 7 phân cảnh • ~105 từ</span>
+                </div>
+              </div>
+
+              <div class="space-y-1">
+                <label for="studio-content-angle" class="block font-semibold text-slate-700">
+                  Góc tiếp cận nội dung (Content Angle):
+                </label>
+                <select
+                  id="studio-content-angle"
+                  class="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+                >
+                  <option value="auto_rotate" selected>Tự động xoay vòng đa phong cách (Khuyên dùng)</option>
+                  <option value="pain_solution">1. Đánh vào nỗi đau &amp; Giải pháp (Pain-Point &amp; Solution)</option>
+                  <option value="deal_hunter">2. So sánh &amp; Bóc giá hời (Deal Hunter)</option>
+                  <option value="authentic_review">3. Trải nghiệm thực tế / Đập hộp chân thực (Authentic Review)</option>
+                  <option value="curiosity_myth">4. Cảnh báo &amp; Tò mò (Curiosity / Myth-Busting)</option>
+                  <option value="use_case_gift">5. Gợi ý theo tình huống / Quà tặng (Use-Case / Lifestyle)</option>
+                </select>
+              </div>
+
+              <label class="flex items-center gap-2 cursor-pointer pt-0.5">
+                <input id="studio-include-bgm" type="checkbox" checked class="accent-shopee-500" />
+                <span class="text-slate-700 font-medium">
+                  Thêm nhạc nền Lo-fi nhẹ (~12% âm lượng, tôn giọng đọc chính)
+                </span>
+              </label>
+
+              <label class="flex items-start gap-2 cursor-pointer pt-0.5">
+                <input id="studio-prefer-review-videos" type="checkbox" checked class="mt-0.5 accent-emerald-600" />
+                <span class="text-slate-700 font-medium leading-snug">
+                  <strong class="text-emerald-700">Ưu tiên ghép Video review thật của người mua (Khuyên dùng)</strong>
+                  — tự cắt clip 3–4.5s, tắt tạp âm và trộn cùng ảnh thật.
+                </span>
+              </label>
+
+              <!-- Upload KOL's Own Real Review Clip (.mp4) -->
+              <div class="rounded-xl border border-dashed border-slate-300 bg-white p-2.5 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-[11px] font-semibold text-slate-700 flex items-center gap-1">
+                    <i data-lucide="film" class="w-3.5 h-3.5 text-shopee-500"></i>
+                    Tải thêm video quay thực tế của riêng bạn (.mp4):
+                  </span>
+                  <input id="studio-upload-clip-input" type="file" accept="video/mp4,video/quicktime,video/webm" multiple class="hidden" />
+                  <button
+                    type="button"
+                    id="btn-studio-upload-clip"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-shopee-600 text-white text-[11px] font-bold transition"
+                  >
+                    <i data-lucide="upload" class="w-3 h-3"></i>
+                    <span>Chọn file .mp4</span>
+                  </button>
+                </div>
+                <div id="studio-uploaded-clips-list" class="flex flex-wrap gap-1.5 text-[11px] text-slate-500">
+                  <span>Chưa có clip riêng nào (tùy chọn, tối đa 25MB/clip).</span>
+                </div>
+              </div>
+
+              <div class="space-y-1.5">
+                <p class="font-semibold text-slate-700">Chế độ xử lý:</p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label class="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 bg-white cursor-pointer hover:border-shopee-400">
+                    <input type="radio" name="studio-publish-mode" value="auto" checked class="accent-shopee-500" />
+                    <span class="font-semibold text-slate-800">Dựng &amp; Đăng tự động đa kênh</span>
+                  </label>
+                  <label class="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 bg-white cursor-pointer hover:border-shopee-400">
+                    <input type="radio" name="studio-publish-mode" value="zip_only" class="accent-shopee-500" />
+                    <span class="font-semibold text-slate-800">Chỉ dựng &amp; Tải hàng loạt (.zip)</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Platforms, Anti-ban delay, Manual confirm -->
+            <div class="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3 text-xs">
+              <p class="font-bold text-slate-900 flex items-center gap-1.5">
+                <i data-lucide="send" class="w-4 h-4 text-shopee-500"></i>
+                Kênh đăng &amp; Giãn cách an toàn chống khóa
+              </p>
+
+              <div class="space-y-1.5">
+                <p class="font-semibold text-slate-700">Chọn nền tảng đăng:</p>
+                <div class="flex flex-wrap gap-2">
+                  <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white cursor-pointer hover:border-slate-400">
+                    <input type="checkbox" class="studio-platform-cb accent-slate-900" value="tiktok" checked />
+                    <span class="font-semibold text-slate-800">TikTok</span>
+                  </label>
+                  <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white cursor-pointer hover:border-shopee-400">
+                    <input type="checkbox" class="studio-platform-cb accent-shopee-500" value="shopee_video" checked />
+                    <span class="font-semibold text-slate-800">Shopee Video</span>
+                  </label>
+                  <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white cursor-pointer hover:border-blue-400">
+                    <input type="checkbox" class="studio-platform-cb accent-blue-600" value="facebook_reels" />
+                    <span class="font-semibold text-slate-800">Facebook Reels</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label for="studio-delay-min" class="block font-semibold text-slate-700 mb-1">Giãn cách tối thiểu (phút):</label>
+                  <input
+                    id="studio-delay-min"
+                    type="number"
+                    min="0"
+                    max="120"
+                    step="0.5"
+                    value="3"
+                    class="w-full px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-800"
+                  />
+                </div>
+                <div>
+                  <label for="studio-delay-max" class="block font-semibold text-slate-700 mb-1">Giãn cách tối đa (phút):</label>
+                  <input
+                    id="studio-delay-max"
+                    type="number"
+                    min="0"
+                    max="120"
+                    step="0.5"
+                    value="5"
+                    class="w-full px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-800"
+                  />
+                </div>
+              </div>
+
+              <label class="flex items-start gap-2 cursor-pointer pt-1">
+                <input id="studio-manual-confirm" type="checkbox" class="mt-0.5 accent-shopee-500" />
+                <span class="text-slate-700 leading-snug">
+                  <strong>Duyệt tay trước khi bấm Đăng</strong> (Extension sẽ tự nạp video + điền caption rồi dừng lại cho bạn kiểm tra).
+                </span>
+              </label>
+
+              <details class="pt-1">
+                <summary class="cursor-pointer font-semibold text-slate-600 hover:text-slate-900">
+                  Nâng cao: Dùng TikTok Content Posting API v2 (tùy chọn)
+                </summary>
+                <div class="mt-2 space-y-2 p-2.5 rounded-xl bg-white border border-slate-200">
+                  <input
+                    id="studio-tiktok-token"
+                    type="password"
+                    placeholder="Nhập TikTok Access Token (để trống nếu đăng qua Chrome Extension)"
+                    class="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800"
+                  />
+                  <select
+                    id="studio-tiktok-post-mode"
+                    class="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800"
+                  >
+                    <option value="DIRECT_POST">DIRECT_POST (Đăng công khai trực tiếp)</option>
+                    <option value="MEDIA_UPLOAD">MEDIA_UPLOAD (Gửi vào hộp thư nháp TikTok)</option>
+                  </select>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- Selected Products List -->
+          <div class="space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h4 class="text-xs sm:text-sm font-bold text-slate-900">
+                Danh sách sản phẩm trong giỏ Video (<span id="studio-cart-list-count">0</span>)
+              </h4>
+              <div class="flex items-center gap-3">
+                <button
+                  type="button"
+                  id="btn-scan-more-shops"
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-bold transition"
+                >
+                  <i data-lucide="radar" class="w-3.5 h-3.5"></i>
+                  <span>Quét thêm video từ các shop khác</span>
+                </button>
+                <button
+                  type="button"
+                  id="btn-studio-clear-cart"
+                  class="text-xs font-semibold text-red-600 hover:text-red-700 hover:underline"
+                >
+                  Xóa toàn bộ giỏ
+                </button>
+              </div>
+            </div>
+            <div id="studio-cart-list" class="space-y-2 max-h-64 overflow-y-auto pr-1"></div>
+          </div>
+
+          <!-- Action Buttons -->
+          <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
+            <label class="inline-flex items-center gap-2 text-xs text-slate-600 mr-auto cursor-pointer">
+              <input id="studio-auto-start-publish" type="checkbox" class="accent-shopee-500" />
+              <span>Tự động đăng ngay sau khi dựng xong (bỏ qua bước xem trước)</span>
+            </label>
+            <button
+              type="button"
+              id="btn-start-batch-generate"
+              class="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-600 hover:to-red-700 text-white text-xs sm:text-sm font-bold shadow-sm transition disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              <span id="btn-gen-icon"><i data-lucide="wand-2" class="w-4 h-4"></i></span>
+              <span id="btn-gen-spinner" class="hidden w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+              <span id="btn-gen-label">Bắt đầu Dựng Video Hàng Loạt</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- TAB 2: Live Progress, Preview & Multi-Channel Publish -->
+        <div id="tab-panel-studio-jobs" class="hidden space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <span id="studio-bridge-badge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold bg-slate-200 text-slate-700">
+                Đang kiểm tra Extension Bridge...
+              </span>
+              <span class="text-slate-500">File .mp4 tự động dọn dẹp sau 2 giờ.</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                id="btn-refresh-publish-jobs"
+                class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-xs font-semibold transition"
+              >
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                <span>Làm mới</span>
+              </button>
+              <button
+                type="button"
+                id="btn-download-all-zip"
+                class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition"
+              >
+                <i data-lucide="archive" class="w-3.5 h-3.5"></i>
+                <span>Tải tất cả (.zip)</span>
+              </button>
+              <button
+                type="button"
+                id="btn-start-batch-publish"
+                class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-bold shadow-xs transition"
+              >
+                <i data-lucide="rocket" class="w-3.5 h-3.5"></i>
+                <span>Bắt đầu Đăng Hàng Loạt</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="studio-jobs-list" class="space-y-4"></div>
         </div>
       </div>
     </div>

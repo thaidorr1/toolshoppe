@@ -279,10 +279,92 @@ def _normalize_image_url(image: Any) -> str:
     if not text:
         return ""
     if text.startswith("http://") or text.startswith("https://"):
-        return text
-    if text.startswith("//"):
-        return f"https:{text}"
-    return f"{SHOPEE_IMAGE_CDN_PREFIX}{text.lstrip('/')}"
+        url = text
+    elif text.startswith("//"):
+        url = f"https:{text}"
+    else:
+        url = f"{SHOPEE_IMAGE_CDN_PREFIX}{text.lstrip('/')}"
+    # Strip Shopee thumbnail suffix `_tn` to always retrieve full-resolution images
+    if url.endswith("_tn"):
+        url = url[:-3]
+    else:
+        url = re.sub(r"_tn(\.[a-zA-Z0-9]+)(\?.*)?$", r"\1\2", url)
+    return url
+
+
+def _extract_video_urls(entry: dict[str, Any], card: dict[str, Any] | None = None) -> list[str]:
+    """Extract official shop video URLs (video_info_list / video) from Shopee product payload."""
+    card = card if isinstance(card, dict) else {}
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add_url(raw: Any) -> None:
+        if not raw or not isinstance(raw, str):
+            return
+        u = raw.strip()
+        if u.startswith("//"):
+            u = f"https:{u}"
+        if u.startswith(("http://", "https://")) and u not in seen:
+            seen.add(u)
+            urls.append(u)
+
+    def _inspect_video_obj(obj: Any) -> None:
+        if isinstance(obj, str):
+            _add_url(obj)
+        elif isinstance(obj, dict):
+            for k in ("default_format", "formats"):
+                val = obj.get(k)
+                if isinstance(val, dict):
+                    _add_url(val.get("url"))
+                elif isinstance(val, list):
+                    for fmt in val:
+                        if isinstance(fmt, dict):
+                            _add_url(fmt.get("url"))
+            for k in ("url", "video_url", "mp4_url", "play_url"):
+                _add_url(obj.get(k))
+        elif isinstance(obj, list):
+            for item in obj:
+                _inspect_video_obj(item)
+
+    for src in (entry, card):
+        for key in ("review_videos", "videos", "video_info_list", "video_list", "video"):
+            if key in src:
+                _inspect_video_obj(src.get(key))
+
+    return urls[:8]
+
+
+def _extract_image_gallery(entry: dict[str, Any], card: dict[str, Any] | None = None) -> list[str]:
+    """Collect all unique high-resolution product images (gallery 5-10 angles) from Shopee payload."""
+    card = card if isinstance(card, dict) else {}
+    raw_candidates: list[Any] = []
+
+    for src in (entry, card):
+        for list_key in ("gallery_images", "images", "imageList", "image_list", "productImages"):
+            vals = src.get(list_key)
+            if isinstance(vals, list):
+                raw_candidates.extend(vals)
+        for single_key in ("imageUrl", "image_url", "image", "cover_image"):
+            val = src.get(single_key)
+            if val:
+                raw_candidates.append(val)
+        tier_vars = src.get("tier_variations")
+        if isinstance(tier_vars, list):
+            for tv in tier_vars:
+                if isinstance(tv, dict) and isinstance(tv.get("images"), list):
+                    raw_candidates.extend(tv["images"])
+
+    gallery: list[str] = []
+    seen: set[str] = set()
+    for raw_img in raw_candidates:
+        url = _normalize_image_url(raw_img)
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        gallery.append(url)
+        if len(gallery) >= 12:
+            break
+    return gallery
 
 
 def _normalize_shop_type(shop_type: Any, item_card: dict[str, Any] | None = None) -> str:
@@ -512,14 +594,18 @@ def _parse_web_api_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     if not item_id and not product_name:
         return None
 
+    gallery_images = _extract_image_gallery(entry, card)
+    video_urls = _extract_video_urls(entry, card)
     image_raw = (
         entry.get("imageUrl")
         or entry.get("image_url")
         or entry.get("image")
         or card.get("image")
-        or (card.get("images")[0] if isinstance(card.get("images"), list) and card.get("images") else "")
+        or (gallery_images[0] if gallery_images else "")
     )
     image_url = _normalize_image_url(image_raw)
+    if image_url and image_url not in gallery_images:
+        gallery_images.insert(0, image_url)
 
     price_min_raw = (
         entry.get("priceMin")
@@ -625,6 +711,8 @@ def _parse_web_api_item(entry: dict[str, Any]) -> dict[str, Any] | None:
         "shopId": str(shop_id or ""),
         "productName": str(product_name),
         "imageUrl": image_url,
+        "images": gallery_images,
+        "videos": video_urls,
         "priceMin": price_min,
         "priceMax": price_max,
         "sales": _to_int(sales, 0),
@@ -1251,11 +1339,19 @@ class ShopeeAffiliateClient:
             else:
                 origin_url = offer_link
 
+        normalized_img = _normalize_image_url(raw.get("imageUrl", ""))
+        normalized_gallery = _extract_image_gallery(raw)
+        normalized_videos = _extract_video_urls(raw)
+        if normalized_img and normalized_img not in normalized_gallery:
+            normalized_gallery.insert(0, normalized_img)
+
         return {
             "itemId": item_id,
             "shopId": shop_id,
             "productName": str(raw.get("productName", "")),
-            "imageUrl": _normalize_image_url(raw.get("imageUrl", "")),
+            "imageUrl": normalized_img or (normalized_gallery[0] if normalized_gallery else ""),
+            "images": normalized_gallery,
+            "videos": normalized_videos,
             "priceMin": price_min,
             "priceMax": price_max,
             "sales": _to_int(raw.get("sales"), 0),
@@ -1478,6 +1574,225 @@ class ShopeeAffiliateClient:
             return group1_exact[:max_items]
 
         return (group1_exact + group2_partial)[:max_items]
+
+    async def fetch_product_review_media(
+        self,
+        shop_id: str,
+        item_id: str,
+        session_id: str | None = None,
+        limit: int = 15,
+    ) -> dict[str, list[str]]:
+        """Fetch real buyer review MP4 videos, buyer photos, and authentic buyer comments from Shopee get_ratings."""
+        sid_clean = str(shop_id or "").strip()
+        iid_clean = str(item_id or "").strip()
+        review_videos: list[str] = []
+        review_images: list[str] = []
+        review_comments: list[str] = []
+        seen_v: set[str] = set()
+        seen_i: set[str] = set()
+        seen_c: set[str] = set()
+
+        if not (sid_clean.isdigit() and iid_clean.isdigit()):
+            return {"review_videos": [], "review_images": [], "review_comments": []}
+
+        cookie_header = self._get_own_cookie(session_id)
+        if not cookie_header:
+            fb = self._find_fallback_cookie()
+            cookie_header = fb[1] if fb else ""
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json",
+            "Referer": f"https://shopee.vn/product/{sid_clean}/{iid_clean}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        if cookie_header:
+            headers["cookie"] = cookie_header
+
+        ratings_url = (
+            f"https://shopee.vn/api/v2/item/get_ratings"
+            f"?itemid={iid_clean}&shopid={sid_clean}&filter=3&type=3&limit={min(20, max(5, limit))}&offset=0"
+        )
+        detail_url = f"https://shopee.vn/api/v4/item/get?itemid={iid_clean}&shopid={sid_clean}"
+
+        spam_comment_markers = (
+            "nhận xu",
+            "mang tính chất",
+            "mang tinh chat",
+            "chưa dùng",
+            "chua dung",
+            "chưa mở",
+            "minh họa",
+            "minh hoa",
+        )
+
+        try:
+            async with AsyncSession(impersonate=CURL_IMPERSONATE, timeout=8) as client:
+                resp = await client.get(ratings_url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    ratings = (data.get("data") or {}).get("ratings") or []
+                    for r in ratings:
+                        if not isinstance(r, dict):
+                            continue
+                        for v in r.get("videos") or []:
+                            if isinstance(v, dict):
+                                v_url = str(v.get("url") or "").strip()
+                                if v_url.startswith("//"):
+                                    v_url = f"https:{v_url}"
+                                if v_url.startswith(("http://", "https://")) and v_url not in seen_v:
+                                    seen_v.add(v_url)
+                                    review_videos.append(v_url)
+                        for img in r.get("images") or []:
+                            img_url = _normalize_image_url(img)
+                            if img_url and img_url not in seen_i:
+                                seen_i.add(img_url)
+                                review_images.append(img_url)
+                        # Extract authentic positive buyer comments
+                        raw_comment = " ".join(str(r.get("comment") or "").split()).strip()
+                        star = _to_int(r.get("rating_star"), 5)
+                        lowered_c = raw_comment.lower()
+                        if (
+                            star >= 4
+                            and 18 <= len(raw_comment) <= 180
+                            and not any(m in lowered_c for m in spam_comment_markers)
+                            and lowered_c not in seen_c
+                        ):
+                            seen_c.add(lowered_c)
+                            review_comments.append(raw_comment)
+
+                # Also try official shop video_info_list
+                d_resp = await client.get(detail_url, headers=headers)
+                if d_resp.status_code == 200:
+                    d_json = d_resp.json()
+                    item_obj = d_json.get("data") or d_json.get("item") or {}
+                    if isinstance(item_obj, dict):
+                        for v_url in _extract_video_urls(item_obj):
+                            if v_url not in seen_v:
+                                seen_v.add(v_url)
+                                review_videos.append(v_url)
+        except Exception as exc:
+            logger.debug("fetch_product_review_media(%s/%s) skipped: %s", sid_clean, iid_clean, exc)
+
+        return {
+            "review_videos": review_videos[:8],
+            "review_images": review_images[:10],
+            "review_comments": review_comments[:6],
+        }
+
+    async def harvest_cross_shop_media(
+        self,
+        product: dict[str, Any],
+        sibling_products: list[dict[str, Any]] | None = None,
+        session_id: str | None = None,
+        max_shops: int = 5,
+    ) -> dict[str, Any]:
+        """Cross-Shop Harvesting: scan top 3-5 highest-selling shops selling the same core product for 10-25 review videos & comments."""
+        primary_shop = str(product.get("shopId") or product.get("shop_id") or "").strip()
+        primary_item = str(product.get("itemId") or product.get("item_id") or "").strip()
+        primary_name = str(product.get("productName") or "").strip()
+        core_tokens = _extract_mandatory_core_tokens(primary_name)[:4]
+
+        # Build candidate shop/item pairs starting with the selected product itself
+        candidates: list[dict[str, Any]] = [product]
+        seen_pairs: set[tuple[str, str]] = set()
+        if primary_shop and primary_item:
+            seen_pairs.add((primary_shop, primary_item))
+
+        matching_siblings: list[dict[str, Any]] = []
+        for sib in sibling_products or []:
+            if not isinstance(sib, dict):
+                continue
+            s_id = str(sib.get("shopId") or sib.get("shop_id") or "").strip()
+            i_id = str(sib.get("itemId") or sib.get("item_id") or "").strip()
+            if not (s_id.isdigit() and i_id.isdigit()) or (s_id, i_id) in seen_pairs:
+                continue
+            sib_name = str(sib.get("productName") or "").strip()
+            if not core_tokens or _matches_all_core_tokens(sib_name, core_tokens[:2]):
+                seen_pairs.add((s_id, i_id))
+                matching_siblings.append(sib)
+
+        # Prioritize top-selling shops (most buyer video reviews)
+        matching_siblings.sort(key=lambda x: _to_int(x.get("sales"), 0), reverse=True)
+        candidates.extend(matching_siblings[: max(0, max_shops - 1)])
+
+        all_videos: list[str] = []
+        review_videos: list[str] = []
+        official_videos: list[str] = []
+        review_images: list[str] = []
+        product_images: list[str] = []
+        review_comments: list[str] = []
+
+        seen_v: set[str] = set()
+        seen_i: set[str] = set()
+        seen_c: set[str] = set()
+
+        # 1. Collect embedded official videos & gallery images from all matched shops
+        for cand in candidates:
+            for v in _extract_video_urls(cand):
+                if v not in seen_v:
+                    seen_v.add(v)
+                    official_videos.append(v)
+                    all_videos.append(v)
+            for img in _extract_image_gallery(cand):
+                if img not in seen_i:
+                    seen_i.add(img)
+                    product_images.append(img)
+
+        # 2. Fetch get_ratings (filter=3&type=3) concurrently across top 3-5 matched shops
+        tasks = []
+        for cand in candidates[:max_shops]:
+            s_id = str(cand.get("shopId") or cand.get("shop_id") or "").strip()
+            i_id = str(cand.get("itemId") or cand.get("item_id") or "").strip()
+            if s_id.isdigit() and i_id.isdigit():
+                tasks.append(
+                    self.fetch_product_review_media(
+                        shop_id=s_id,
+                        item_id=i_id,
+                        session_id=session_id,
+                        limit=15,
+                    )
+                )
+
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if not isinstance(res, dict):
+                    continue
+                for v in res.get("review_videos") or []:
+                    if v not in seen_v:
+                        seen_v.add(v)
+                        review_videos.append(v)
+                        all_videos.append(v)
+                for img in res.get("review_images") or []:
+                    if img not in seen_i:
+                        seen_i.add(img)
+                        review_images.append(img)
+                for c in res.get("review_comments") or []:
+                    lc = c.lower()
+                    if lc not in seen_c:
+                        seen_c.add(lc)
+                        review_comments.append(c)
+
+        # Prioritize buyer review videos before official shop videos
+        ordered_videos = (review_videos + [v for v in official_videos if v not in review_videos])[:25]
+        ordered_images = (review_images + product_images)[:18]
+
+        return {
+            "review_videos": review_videos[:20],
+            "official_videos": official_videos[:10],
+            "all_videos": ordered_videos,
+            "review_images": review_images[:12],
+            "product_images": product_images[:12],
+            "all_images": ordered_images,
+            "review_comments": review_comments[:6],
+            "shops_scanned": len(candidates),
+            "total_videos": len(ordered_videos),
+            "total_images": len(ordered_images),
+        }
 
     async def search_multi_keywords(
         self,

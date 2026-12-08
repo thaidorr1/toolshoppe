@@ -6,3 +6,4 @@ __pycache__/
 *.py[cod]
 chrome_affiliate_profile/
 chrome_profiles/
+backend/tmp_videos/

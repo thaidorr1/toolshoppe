@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import io
 import re
 import time
 import traceback
+import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -20,11 +23,18 @@ from pydantic import BaseModel, Field
 
 from backend.config import settings
 from backend.services.ai_extractor import MissingGeminiAPIKeyError, extract_keywords
+from backend.services.auto_publisher import auto_publisher
 from backend.services.extension_bridge import extension_bridge
 from backend.services.shopee_client import (
     ShopeeNotLoggedInError,
     sanitize_session_id,
     shopee_client,
+)
+from backend.services.video_generator import (
+    ALLOWED_VOICES,
+    DEFAULT_VOICE,
+    discover_product_media,
+    ensure_video_tmp_dir,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -76,6 +86,66 @@ class ExportExcelRequest(BaseModel):
     sort_by: str = "commission_rate_desc"
     export_mode: str = "both"
     sub_id: str = ""
+
+
+class BridgePublishResultRequest(BaseModel):
+    task_id: str = Field(..., min_length=1)
+    status: str = "published"
+    post_url: str | None = None
+    error: str | None = None
+    details: Any = None
+
+
+class BatchGenerateVideosRequest(BaseModel):
+    products: list[dict[str, Any]] = Field(default_factory=list)
+    sub_id: str = ""
+    voice: str = DEFAULT_VOICE
+    platforms: list[str] = Field(default_factory=lambda: ["tiktok"])
+    publish_mode: str = "auto"  # auto | zip_only
+    delay_min_minutes: float = 3.0
+    delay_max_minutes: float = 5.0
+    manual_confirm: bool = False
+    tiktok_access_token: str = ""
+    tiktok_post_mode: str = "DIRECT_POST"
+    target_duration_seconds: float = 30.0
+    include_bgm: bool = True
+    prefer_review_videos: bool = True
+    content_angle: str = "auto_rotate"
+    sibling_products: list[dict[str, Any]] = Field(default_factory=list)
+    user_clip_ids: list[str] = Field(default_factory=list)
+    auto_start_publish: bool = False
+
+
+class DiscoverMediaRequest(BaseModel):
+    products: list[dict[str, Any]] = Field(default_factory=list)
+    sibling_products: list[dict[str, Any]] = Field(default_factory=list)
+    max_shops: int = 5
+
+
+class UpdatePublishJobRequest(BaseModel):
+    caption: str | None = None
+    pinned_comment: str | None = None
+    voiceover_script: str | None = None
+    platforms: list[str] | None = None
+    schedule_time: str | None = None
+    delay_minutes: float | None = None
+    manual_confirm: bool | None = None
+    tiktok_post_mode: str | None = None
+
+
+class StartBatchPublishRequest(BaseModel):
+    job_ids: list[str] | None = None
+    delay_min_minutes: float | None = None
+    delay_max_minutes: float | None = None
+
+
+class DownloadVideosZipRequest(BaseModel):
+    job_ids: list[str] = Field(default_factory=list)
+
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    auto_publisher.start_background_maintenance()
 
 
 def _get_session_id(request: Request) -> str:
@@ -199,6 +269,9 @@ async def health_check(request: Request) -> dict[str, Any]:
         "mock_mode": settings.MOCK_MODE,
         "use_open_api": settings.use_open_api,
         "bridge_connected": bool(bridge_status.get("connected")),
+        "bridge_publish_connected": bool(bridge_status.get("publish_connected")),
+        "tiktok_api_configured": bool(settings.TIKTOK_ACCESS_TOKEN.strip()),
+        "available_voices": ALLOWED_VOICES,
         "session_id": session_info.get("session_id"),
         "has_own_cookie": bool(session_info.get("has_own_cookie")),
         "has_host_cookie": bool(session_info.get("has_host_cookie")),
@@ -234,6 +307,31 @@ async def bridge_result(payload: BridgeResultRequest, request: Request) -> dict[
 async def bridge_status() -> dict[str, Any]:
     """Return current Chrome Extension connection status."""
     return extension_bridge.get_status()
+
+
+@app.get("/api/bridge/publish_poll")
+async def bridge_publish_poll(request: Request) -> dict[str, Any]:
+    """Long-poll endpoint called by Chrome Extension to fetch queued video publish tasks."""
+    _verify_bridge_secret(request)
+    task = await extension_bridge.poll_next_publish_task(timeout=10.0)
+    return {"task": task}
+
+
+@app.post("/api/bridge/publish_result")
+async def bridge_publish_result(
+    payload: BridgePublishResultRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Receive video upload/publish results or errors back from the Chrome Extension."""
+    _verify_bridge_secret(request)
+    matched = extension_bridge.submit_publish_result(
+        task_id=payload.task_id,
+        status=payload.status,
+        post_url=payload.post_url,
+        error=payload.error,
+        details=payload.details,
+    )
+    return {"status": "ok", "matched": matched}
 
 
 @app.post("/api/session/cookies")
@@ -734,6 +832,221 @@ async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> St
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.post("/api/videos/batch-generate")
+async def batch_generate_videos(
+    payload: BatchGenerateVideosRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Queue batch Affiliate video generation (Gemini copy + Edge-TTS + Pillow + FFmpeg)."""
+    if not payload.products:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 sản phẩm để tạo video.")
+    if len(payload.products) > 30:
+        raise HTTPException(status_code=400, detail="Mỗi đợt tạo tối đa 30 video để đảm bảo ổn định.")
+
+    session_id = _get_session_id(request)
+    jobs = await auto_publisher.create_batch_jobs(
+        products=payload.products,
+        session_id=session_id,
+        sub_id=payload.sub_id,
+        voice=payload.voice,
+        platforms=payload.platforms,
+        publish_mode=payload.publish_mode,
+        delay_min_minutes=payload.delay_min_minutes,
+        delay_max_minutes=payload.delay_max_minutes,
+        manual_confirm=payload.manual_confirm,
+        tiktok_access_token=payload.tiktok_access_token,
+        tiktok_post_mode=payload.tiktok_post_mode,
+        target_duration_seconds=payload.target_duration_seconds,
+        include_bgm=payload.include_bgm,
+        prefer_review_videos=payload.prefer_review_videos,
+        content_angle=payload.content_angle,
+        sibling_products=payload.sibling_products,
+        user_clip_ids=payload.user_clip_ids,
+        auto_start_publish=payload.auto_start_publish,
+    )
+    return {"status": "ok", "count": len(jobs), "jobs": jobs}
+
+
+@app.post("/api/videos/discover-media")
+async def discover_videos_media(
+    payload: DiscoverMediaRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Cross-shop discovery: inspect real review clips, segments, buyer comments & photos for Video Studio cart."""
+    session_id = _get_session_id(request)
+    items = (payload.products or [])[:20]
+    siblings = payload.sibling_products or []
+    max_shops = max(1, min(8, int(payload.max_shops or 5)))
+
+    async def _one(prod: dict[str, Any]) -> dict[str, Any]:
+        info = await discover_product_media(
+            prod,
+            session_id=session_id,
+            sibling_products=siblings,
+            max_shops=max_shops,
+        )
+        return {
+            "itemId": str(prod.get("itemId") or prod.get("item_id") or ""),
+            "shopId": str(prod.get("shopId") or prod.get("shop_id") or ""),
+            "total_videos": info["total_videos"],
+            "total_images": info["total_images"],
+            "estimated_real_segments": info.get("estimated_real_segments", info["total_videos"] * 2),
+            "shops_scanned": info.get("shops_scanned", 1),
+            "review_videos_count": len(info["review_videos"]),
+            "review_images_count": len(info["review_images"]),
+            "review_comments_count": len(info.get("review_comments") or []),
+        }
+
+    results = await asyncio.gather(*(_one(p) for p in items))
+    return {"status": "ok", "media": results}
+
+
+@app.post("/api/videos/upload-clip")
+async def upload_user_review_clip(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Allow KOLs to upload their own real product review .mp4 clip (max 25MB) for AI editing."""
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="File video tải lên rỗng.")
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Mỗi clip tải lên tối đa 25MB để đảm bảo tốc độ dựng.")
+
+    clip_id = f"uclip_{uuid.uuid4().hex[:12]}"
+    out_path = ensure_video_tmp_dir() / f"{clip_id}.mp4"
+    out_path.write_bytes(raw_bytes)
+    return {
+        "status": "ok",
+        "clip_id": clip_id,
+        "filename": file.filename or f"{clip_id}.mp4",
+        "size_bytes": len(raw_bytes),
+    }
+
+
+@app.get("/api/videos/{job_id}.mp4")
+async def serve_generated_video(job_id: str) -> FileResponse:
+    """Serve a generated 1080x1920 Affiliate MP4 video for preview or Chrome Extension download."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", job_id):
+        raise HTTPException(status_code=400, detail="job_id không hợp lệ.")
+    video_file = (ensure_video_tmp_dir() / f"{job_id}.mp4").resolve()
+    if not video_file.exists() or not video_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Không tìm thấy file video (có thể chưa dựng xong hoặc đã tự động dọn dẹp sau 2 giờ).",
+        )
+    return FileResponse(
+        path=str(video_file),
+        media_type="video/mp4",
+        filename=f"{job_id}.mp4",
+    )
+
+
+@app.post("/api/videos/download-zip")
+async def download_videos_zip(payload: DownloadVideosZipRequest) -> StreamingResponse:
+    """Bundle generated MP4 videos + captions/pinned comments text file into a single .zip."""
+    all_jobs = auto_publisher.list_jobs()
+    requested = set(payload.job_ids or [])
+    selected = [
+        j for j in all_jobs
+        if (not requested or j["job_id"] in requested)
+        and j.get("video_path")
+        and Path(j["video_path"]).exists()
+    ]
+    if not selected:
+        raise HTTPException(
+            status_code=400,
+            detail="Không có video nào sẵn sàng để đóng gói tải về (.zip).",
+        )
+
+    buf = io.BytesIO()
+    manifest_lines: list[str] = []
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for idx, job in enumerate(selected, start=1):
+            vid_path = Path(job["video_path"])
+            prod_name = str((job.get("product_info") or {}).get("productName") or job["job_id"])
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", prod_name)[:36].strip("_") or job["job_id"]
+            arc_name = f"{idx:02d}_{slug}_{job['job_id']}.mp4"
+            zf.write(vid_path, arcname=arc_name)
+
+            manifest_lines.extend(
+                [
+                    f"=== {idx:02d}. {prod_name} ===",
+                    f"File Video: {arc_name}",
+                    f"Link Affiliate: {job.get('affiliate_link', '')}",
+                    f"Caption + Hashtag:\n{job.get('caption', '')}",
+                    f"Bình luận ghim:\n{job.get('pinned_comment', '')}",
+                    f"Kịch bản Voiceover:\n{job.get('voiceover_script', '')}",
+                    "-" * 50,
+                    "",
+                ]
+            )
+        zf.writestr("noi_dung_caption_binh_luan_ghim.txt", "\n".join(manifest_lines).encode("utf-8"))
+
+    buf.seek(0)
+    filename = f"shopee_affiliate_videos_{len(selected)}.zip"
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/publish/jobs")
+async def list_publish_jobs() -> dict[str, Any]:
+    """Return all video generation & publish jobs with live progress."""
+    return {
+        "jobs": auto_publisher.list_jobs(),
+        "bridge_status": extension_bridge.get_status(),
+    }
+
+
+@app.get("/api/publish/jobs/{job_id}")
+async def get_publish_job(job_id: str) -> dict[str, Any]:
+    job = auto_publisher.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
+    return {"job": job.model_dump()}
+
+
+@app.patch("/api/publish/jobs/{job_id}")
+async def update_publish_job(job_id: str, payload: UpdatePublishJobRequest) -> dict[str, Any]:
+    """Edit caption, pinned comment, platforms, schedule, or manual confirm before publishing."""
+    updated = auto_publisher.update_job(job_id, payload.model_dump(exclude_none=True))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
+    return {"status": "ok", "job": updated.model_dump()}
+
+
+@app.delete("/api/publish/jobs/{job_id}")
+async def delete_publish_job(job_id: str) -> dict[str, Any]:
+    deleted = auto_publisher.delete_job(job_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
+    return {"status": "ok"}
+
+
+@app.post("/api/publish/start")
+async def start_batch_publish(payload: StartBatchPublishRequest) -> dict[str, Any]:
+    """Start sequential multi-channel publishing with safe randomized delays."""
+    result = await auto_publisher.start_batch_publish(
+        job_ids=payload.job_ids,
+        delay_min_minutes=payload.delay_min_minutes,
+        delay_max_minutes=payload.delay_max_minutes,
+    )
+    return {"status": "ok", **result}
+
+
+@app.post("/api/publish/jobs/{job_id}/publish-now")
+async def publish_job_now(job_id: str) -> dict[str, Any]:
+    """Immediately publish a single ready video job across its selected platforms."""
+    job = auto_publisher.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
+    try:
+        updated = await auto_publisher.publish_single_job(job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "job": updated}
 
 
 if FRONTEND_DIR.exists():

@@ -2,6 +2,7 @@
 
 const API_BASE = ""; // Always use same-origin relative paths (compatible with Cloudflare Tunnel HTTPS)
 const SESSION_STORAGE_KEY = "shopee_aff_session_id";
+const VIDEO_CART_STORAGE_KEY = "shopee_aff_video_cart_v1";
 
 function getOrCreateSessionId() {
   try {
@@ -57,6 +58,16 @@ const state = {
   pageSize: 24,
   lastSearchPayload: null,
   progressTimers: [],
+  videoCart: [],
+  publishJobs: [],
+  bridgeStatus: { connected: false, publish_connected: false },
+  studioActiveTab: "queue",
+  studioPollTimer: null,
+  isGeneratingVideos: false,
+  isDownloadingZip: false,
+  openPreviewJobIds: new Set(),
+  studioMediaStats: {},
+  uploadedUserClips: [],
 };
 
 // DOM Elements
@@ -151,6 +162,53 @@ const els = {
   btnConfirmExportSpinner: document.getElementById("btn-confirm-export-spinner"),
   btnConfirmExportLabel: document.getElementById("btn-confirm-export-label"),
   toastContainer: document.getElementById("toast-container"),
+  // Video Studio & Multi-session Queue elements
+  btnOpenVideoStudioHeader: document.getElementById("btn-open-video-studio-header"),
+  headerVideoCartBadge: document.getElementById("header-video-cart-badge"),
+  btnSelectPageVideo: document.getElementById("btn-select-page-video"),
+  videoFloatingBar: document.getElementById("video-floating-bar"),
+  floatingCartCount: document.getElementById("floating-cart-count"),
+  btnClearVideoCart: document.getElementById("btn-clear-video-cart"),
+  btnOpenVideoStudio: document.getElementById("btn-open-video-studio"),
+  btnOpenVideoStudioLabel: document.getElementById("btn-open-video-studio-label"),
+  videoStudioModal: document.getElementById("video-studio-modal"),
+  btnCloseVideoStudio: document.getElementById("btn-close-video-studio"),
+  tabBtnStudioQueue: document.getElementById("tab-btn-studio-queue"),
+  tabBtnStudioJobs: document.getElementById("tab-btn-studio-jobs"),
+  tabQueueCount: document.getElementById("tab-queue-count"),
+  tabJobsCount: document.getElementById("tab-jobs-count"),
+  tabPanelStudioQueue: document.getElementById("tab-panel-studio-queue"),
+  tabPanelStudioJobs: document.getElementById("tab-panel-studio-jobs"),
+  studioVoiceSelect: document.getElementById("studio-voice-select"),
+  studioSubIdInput: document.getElementById("studio-subid-input"),
+  studioDurationInput: document.getElementById("studio-duration-input"),
+  studioDurationUnit: document.getElementById("studio-duration-unit"),
+  studioDurationHint: document.getElementById("studio-duration-hint"),
+  studioContentAngle: document.getElementById("studio-content-angle"),
+  studioIncludeBgm: document.getElementById("studio-include-bgm"),
+  studioPreferReviewVideos: document.getElementById("studio-prefer-review-videos"),
+  btnScanMoreShops: document.getElementById("btn-scan-more-shops"),
+  studioUploadClipInput: document.getElementById("studio-upload-clip-input"),
+  btnStudioUploadClip: document.getElementById("btn-studio-upload-clip"),
+  studioUploadedClipsList: document.getElementById("studio-uploaded-clips-list"),
+  studioDelayMin: document.getElementById("studio-delay-min"),
+  studioDelayMax: document.getElementById("studio-delay-max"),
+  studioManualConfirm: document.getElementById("studio-manual-confirm"),
+  studioTiktokToken: document.getElementById("studio-tiktok-token"),
+  studioTiktokPostMode: document.getElementById("studio-tiktok-post-mode"),
+  studioAutoStartPublish: document.getElementById("studio-auto-start-publish"),
+  studioCartListCount: document.getElementById("studio-cart-list-count"),
+  studioCartList: document.getElementById("studio-cart-list"),
+  btnStudioClearCart: document.getElementById("btn-studio-clear-cart"),
+  btnStartBatchGenerate: document.getElementById("btn-start-batch-generate"),
+  btnGenIcon: document.getElementById("btn-gen-icon"),
+  btnGenSpinner: document.getElementById("btn-gen-spinner"),
+  btnGenLabel: document.getElementById("btn-gen-label"),
+  studioBridgeBadge: document.getElementById("studio-bridge-badge"),
+  btnRefreshPublishJobs: document.getElementById("btn-refresh-publish-jobs"),
+  btnDownloadAllZip: document.getElementById("btn-download-all-zip"),
+  btnStartBatchPublish: document.getElementById("btn-start-batch-publish"),
+  studioJobsList: document.getElementById("studio-jobs-list"),
 };
 
 function escapeHtml(str) {
@@ -786,9 +844,13 @@ function renderProducts() {
       const safeOfferUrl = escapeHtml(item.offerLink || "#");
       const cleanOriginUrl = toCleanShopeeProductUrl(item);
       const safeOriginUrl = escapeHtml(cleanOriginUrl);
+      const cartKey = getProductCartKey(item);
+      const inCart = isProductKeyInCart(cartKey);
 
       return `
-        <article class="group bg-white rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-lg hover:-translate-y-0.5 hover:border-shopee-200 transition-all duration-200 flex flex-col overflow-hidden">
+        <article class="group bg-white rounded-2xl border ${
+          inCart ? "border-shopee-500 ring-2 ring-shopee-500/20" : "border-slate-200/90"
+        } shadow-xs hover:shadow-lg hover:-translate-y-0.5 hover:border-shopee-200 transition-all duration-200 flex flex-col overflow-hidden">
           <!-- Thumbnail & Floating Badges -->
           <div class="relative aspect-square bg-slate-100 overflow-hidden">
             <img
@@ -797,8 +859,21 @@ function renderProducts() {
               loading="lazy"
               class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
             />
-            <!-- Shop Type Badge (Top Left) -->
-            <div class="absolute top-2.5 left-2.5 flex flex-wrap gap-1">
+            <!-- Multi-Select Video Queue Checkbox + Shop Type Badge (Top Left) -->
+            <div class="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+              <label
+                title="Chọn sản phẩm vào hàng đợi Tạo & Đăng Video"
+                class="inline-flex items-center justify-center w-7 h-7 rounded-lg ${
+                  inCart ? "bg-shopee-500 text-white" : "bg-white/95 text-slate-700 hover:bg-orange-50"
+                } border border-slate-200/90 shadow-sm cursor-pointer transition"
+              >
+                <input
+                  type="checkbox"
+                  class="cb-video-queue w-4 h-4 accent-shopee-500 cursor-pointer"
+                  data-cart-key="${escapeHtml(cartKey)}"
+                  ${inCart ? "checked" : ""}
+                />
+              </label>
               ${getShopTypeBadgeHtml(item.shopType)}
             </div>
 
@@ -865,6 +940,19 @@ function renderProducts() {
 
             <!-- Quick Action Buttons -->
             <div class="space-y-2 pt-0.5">
+              <button
+                type="button"
+                class="btn-toggle-video-queue w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition shadow-2xs border ${
+                  inCart
+                    ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-300"
+                    : "bg-orange-50 hover:bg-orange-100 text-shopee-700 border-orange-200"
+                }"
+                data-cart-key="${escapeHtml(cartKey)}"
+              >
+                <i data-lucide="${inCart ? "check-circle-2" : "video"}" class="w-3.5 h-3.5"></i>
+                <span>${inCart ? "Đã thêm vào hàng đợi Video" : "+ Thêm vào hàng đợi Video"}</span>
+              </button>
+
               <button
                 type="button"
                 class="btn-copy-origin w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-600 hover:to-red-700 text-white text-xs font-bold transition shadow-2xs"
@@ -1428,8 +1516,14 @@ function bindEvents() {
     renderProducts();
   });
 
-  // Event delegation for Copy Link gốc & Copy Link Aff buttons
+  // Event delegation for Video Queue toggle, Copy Link gốc & Copy Link Aff buttons
   els.productsGrid.addEventListener("click", (e) => {
+    const toggleVideoBtn = e.target.closest(".btn-toggle-video-queue");
+    if (toggleVideoBtn) {
+      const key = toggleVideoBtn.dataset.cartKey || "";
+      toggleProductByCartKey(key);
+      return;
+    }
     const originBtn = e.target.closest(".btn-copy-origin");
     if (originBtn) {
       handleCopyOriginLink(originBtn);
@@ -1441,6 +1535,162 @@ function bindEvents() {
     }
   });
 
+  els.productsGrid.addEventListener("change", (e) => {
+    const cb = e.target.closest(".cb-video-queue");
+    if (cb) {
+      const key = cb.dataset.cartKey || "";
+      toggleProductByCartKey(key);
+    }
+  });
+
+  // Video Studio & Floating Toolbar events
+  if (els.btnSelectPageVideo) {
+    els.btnSelectPageVideo.addEventListener("click", addVisiblePageToVideoCart);
+  }
+  if (els.btnClearVideoCart) {
+    els.btnClearVideoCart.addEventListener("click", clearVideoCart);
+  }
+  if (els.btnStudioClearCart) {
+    els.btnStudioClearCart.addEventListener("click", clearVideoCart);
+  }
+  if (els.btnScanMoreShops) {
+    els.btnScanMoreShops.addEventListener("click", () => discoverCartMediaStats(true));
+  }
+  if (els.btnOpenVideoStudio) {
+    els.btnOpenVideoStudio.addEventListener("click", () => openVideoStudioModal("queue"));
+  }
+  if (els.btnOpenVideoStudioHeader) {
+    els.btnOpenVideoStudioHeader.addEventListener("click", () => {
+      openVideoStudioModal(state.videoCart.length > 0 ? "queue" : "jobs");
+    });
+  }
+  if (els.btnCloseVideoStudio) {
+    els.btnCloseVideoStudio.addEventListener("click", closeVideoStudioModal);
+  }
+  if (els.videoStudioModal) {
+    els.videoStudioModal.addEventListener("click", (e) => {
+      if (e.target === els.videoStudioModal) closeVideoStudioModal();
+    });
+  }
+  if (els.tabBtnStudioQueue) {
+    els.tabBtnStudioQueue.addEventListener("click", () => switchStudioTab("queue"));
+  }
+  if (els.tabBtnStudioJobs) {
+    els.tabBtnStudioJobs.addEventListener("click", () => switchStudioTab("jobs"));
+  }
+  if (els.btnStartBatchGenerate) {
+    els.btnStartBatchGenerate.addEventListener("click", startBatchGenerateVideos);
+  }
+  if (els.btnStudioUploadClip && els.studioUploadClipInput) {
+    els.btnStudioUploadClip.addEventListener("click", () => els.studioUploadClipInput.click());
+    els.studioUploadClipInput.addEventListener("change", (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length) handleUploadUserClips(files);
+      e.target.value = "";
+    });
+  }
+  if (els.studioUploadedClipsList) {
+    els.studioUploadedClipsList.addEventListener("click", (e) => {
+      const rm = e.target.closest(".btn-remove-uploaded-clip");
+      if (rm) {
+        const cid = rm.dataset.clipId;
+        state.uploadedUserClips = state.uploadedUserClips.filter((c) => c.clip_id !== cid);
+        renderUploadedClipsList();
+      }
+    });
+  }
+  document.querySelectorAll(".studio-duration-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const secs = Number(btn.dataset.seconds) || 30;
+      if (els.studioDurationUnit) els.studioDurationUnit.value = "seconds";
+      if (els.studioDurationInput) {
+        els.studioDurationInput.min = "10";
+        els.studioDurationInput.max = "180";
+        els.studioDurationInput.step = "1";
+        els.studioDurationInput.value = String(secs);
+      }
+      updateStudioDurationUI();
+    });
+  });
+  if (els.studioDurationInput) {
+    els.studioDurationInput.addEventListener("input", updateStudioDurationUI);
+  }
+  if (els.studioDurationUnit) {
+    els.studioDurationUnit.addEventListener("change", () => {
+      const unit = els.studioDurationUnit.value;
+      const cur = Number(els.studioDurationInput?.value) || 30;
+      if (unit === "minutes") {
+        const mins = Math.min(3, Math.max(0.2, Math.round((cur / 60) * 10) / 10));
+        if (els.studioDurationInput) {
+          els.studioDurationInput.min = "0.2";
+          els.studioDurationInput.max = "3";
+          els.studioDurationInput.step = "0.1";
+          els.studioDurationInput.value = String(mins);
+        }
+      } else {
+        const secs = Math.min(180, Math.max(10, Math.round(cur * 60)));
+        if (els.studioDurationInput) {
+          els.studioDurationInput.min = "10";
+          els.studioDurationInput.max = "180";
+          els.studioDurationInput.step = "1";
+          els.studioDurationInput.value = String(secs);
+        }
+      }
+      updateStudioDurationUI();
+    });
+  }
+  if (els.btnRefreshPublishJobs) {
+    els.btnRefreshPublishJobs.addEventListener("click", () => fetchPublishJobs(true));
+  }
+  if (els.btnStartBatchPublish) {
+    els.btnStartBatchPublish.addEventListener("click", startBatchPublishAll);
+  }
+  if (els.btnDownloadAllZip) {
+    els.btnDownloadAllZip.addEventListener("click", downloadAllVideosZip);
+  }
+  if (els.studioCartList) {
+    els.studioCartList.addEventListener("click", (e) => {
+      const rmBtn = e.target.closest(".btn-remove-cart-item");
+      if (rmBtn) {
+        removeCartItemByKey(rmBtn.dataset.cartKey || "");
+      }
+    });
+  }
+  if (els.studioJobsList) {
+    els.studioJobsList.addEventListener("click", (e) => {
+      const previewBtn = e.target.closest(".btn-job-toggle-preview");
+      if (previewBtn) {
+        const jid = previewBtn.dataset.jobId;
+        if (state.openPreviewJobIds.has(jid)) {
+          state.openPreviewJobIds.delete(jid);
+        } else {
+          state.openPreviewJobIds.add(jid);
+        }
+        renderPublishJobs();
+        return;
+      }
+      const saveBtn = e.target.closest(".btn-job-save-copy");
+      if (saveBtn) {
+        handleSaveJobCopy(saveBtn.dataset.jobId);
+        return;
+      }
+      const copyPinnedBtn = e.target.closest(".btn-job-copy-pinned");
+      if (copyPinnedBtn) {
+        handleCopyJobPinnedComment(copyPinnedBtn.dataset.jobId);
+        return;
+      }
+      const pubNowBtn = e.target.closest(".btn-job-publish-now");
+      if (pubNowBtn) {
+        handlePublishJobNow(pubNowBtn.dataset.jobId);
+        return;
+      }
+      const delBtn = e.target.closest(".btn-job-delete");
+      if (delBtn) {
+        handleDeletePublishJob(delBtn.dataset.jobId);
+      }
+    });
+  }
+
   // Quick sample buttons in empty state
   document.querySelectorAll(".quick-sample").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1450,7 +1700,837 @@ function bindEvents() {
   });
 }
 
+// =========================================================================
+// Multi-Session Video Cart (localStorage) & Batch Video Studio Dashboard
+// =========================================================================
+
+function getProductCartKey(item) {
+  if (!item) return "";
+  const shopId = String(item.shopId || item.shop_id || "").trim();
+  const itemId = String(item.itemId || item.item_id || "").trim();
+  if (shopId && itemId) return `${shopId}_${itemId}`;
+  if (itemId) return `item_${itemId}`;
+  if (item.offerLink) return String(item.offerLink).trim();
+  return String(item.productName || "").trim().slice(0, 80);
+}
+
+function loadVideoCart() {
+  try {
+    const raw = localStorage.getItem(VIDEO_CART_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    state.videoCart = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    state.videoCart = [];
+  }
+  updateVideoCartUI();
+}
+
+function saveVideoCart() {
+  try {
+    localStorage.setItem(VIDEO_CART_STORAGE_KEY, JSON.stringify(state.videoCart));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function isProductKeyInCart(cartKey) {
+  if (!cartKey) return false;
+  return state.videoCart.some((p) => getProductCartKey(p) === cartKey);
+}
+
+function toggleProductByCartKey(cartKey) {
+  if (!cartKey) return;
+  const idx = state.videoCart.findIndex((p) => getProductCartKey(p) === cartKey);
+  if (idx >= 0) {
+    state.videoCart.splice(idx, 1);
+    saveVideoCart();
+    updateVideoCartUI();
+    renderProducts();
+    showToast("Đã bỏ sản phẩm khỏi hàng đợi Video.");
+    return;
+  }
+  const found =
+    state.allProducts.find((p) => getProductCartKey(p) === cartKey) ||
+    state.visibleProducts.find((p) => getProductCartKey(p) === cartKey);
+  if (!found) return;
+  state.videoCart.push({ ...found });
+  saveVideoCart();
+  updateVideoCartUI();
+  renderProducts();
+  showToast(`Đã thêm vào hàng đợi Video (${state.videoCart.length} sản phẩm)!`);
+}
+
+function addVisiblePageToVideoCart() {
+  if (!state.visibleProducts.length) {
+    showToast("Không có sản phẩm nào để chọn.", "error");
+    return;
+  }
+  const pageSizeVal = els.pageSizeSelect ? els.pageSizeSelect.value : "24";
+  const perPage = pageSizeVal === "all" ? state.visibleProducts.length : Math.max(1, Number(pageSizeVal) || 24);
+  const startIdx = (state.currentPage - 1) * perPage;
+  const pageItems = state.visibleProducts.slice(startIdx, startIdx + perPage);
+
+  let added = 0;
+  for (const item of pageItems) {
+    const key = getProductCartKey(item);
+    if (!isProductKeyInCart(key)) {
+      state.videoCart.push({ ...item });
+      added++;
+    }
+  }
+  saveVideoCart();
+  updateVideoCartUI();
+  renderProducts();
+  if (added > 0) {
+    showToast(`Đã thêm ${added} sản phẩm vào hàng đợi Video (Tổng: ${state.videoCart.length})!`);
+  } else {
+    showToast("Tất cả sản phẩm trên trang này đã có trong hàng đợi Video.");
+  }
+}
+
+function removeCartItemByKey(cartKey) {
+  state.videoCart = state.videoCart.filter((p) => getProductCartKey(p) !== cartKey);
+  saveVideoCart();
+  updateVideoCartUI();
+  renderStudioCartList();
+  renderProducts();
+}
+
+function clearVideoCart() {
+  if (!state.videoCart.length) return;
+  state.videoCart = [];
+  saveVideoCart();
+  updateVideoCartUI();
+  renderStudioCartList();
+  renderProducts();
+  showToast("Đã xóa sạch giỏ sản phẩm Video.");
+}
+
+function updateVideoCartUI() {
+  const count = state.videoCart.length;
+  if (els.headerVideoCartBadge) els.headerVideoCartBadge.textContent = String(count);
+  if (els.floatingCartCount) els.floatingCartCount.textContent = String(count);
+  if (els.tabQueueCount) els.tabQueueCount.textContent = String(count);
+  if (els.studioCartListCount) els.studioCartListCount.textContent = String(count);
+  if (els.btnOpenVideoStudioLabel) {
+    els.btnOpenVideoStudioLabel.textContent = `Tạo & Đăng Video Hàng Loạt (${count} sản phẩm)`;
+  }
+  if (els.videoFloatingBar) {
+    els.videoFloatingBar.classList.toggle("hidden", count === 0);
+  }
+}
+
+function renderStudioCartList() {
+  if (!els.studioCartList) return;
+  if (!state.videoCart.length) {
+    els.studioCartList.innerHTML = `
+      <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-xs text-slate-500">
+        Chưa có sản phẩm nào trong giỏ Video. Hãy tích chọn sản phẩm trên danh sách tìm kiếm!
+      </div>
+    `;
+    return;
+  }
+
+  els.studioCartList.innerHTML = state.videoCart
+    .map((item, idx) => {
+      const key = getProductCartKey(item);
+      const mediaKey = `${item.shopId || ""}_${item.itemId || ""}`;
+      const stats = state.studioMediaStats[mediaKey];
+      const localImgCount = Array.isArray(item.images) && item.images.length ? item.images.length : item.imageUrl ? 1 : 0;
+      const localVidCount = Array.isArray(item.videos) ? item.videos.length : 0;
+      const vidCount = stats ? stats.total_videos : localVidCount;
+      const segCount = stats ? (stats.estimated_real_segments || vidCount * 2) : localVidCount * 2;
+      const shopsCount = stats ? (stats.shops_scanned || 1) : 1;
+      const imgCount = stats ? Math.max(stats.total_images, localImgCount) : localImgCount;
+      const mediaBadge = stats
+        ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+            segCount > 0 ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-slate-100 text-slate-600 border border-slate-200"
+          }">🎬 Đã gom ${segCount} cảnh quay thật từ ${shopsCount} shop + ${imgCount} ảnh</span>`
+        : `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-slate-100 text-slate-500 border border-slate-200">🔍 Đang quét video xuyên shop + ${imgCount} ảnh...</span>`;
+
+      return `
+        <div class="flex items-center gap-3 p-2.5 rounded-xl border border-slate-200 bg-white hover:border-shopee-200 transition">
+          <span class="text-xs font-bold text-slate-400 w-5 text-center">${idx + 1}</span>
+          <img
+            src="${escapeHtml(item.imageUrl || "")}"
+            alt=""
+            class="w-12 h-12 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-100"
+          />
+          <div class="flex-1 min-w-0">
+            <p class="text-xs font-semibold text-slate-900 truncate">${escapeHtml(item.productName || "Sản phẩm Shopee")}</p>
+            <div class="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500">
+              <span class="font-bold text-slate-800">${escapeHtml(formatVND(item.priceMin || item.price))}</span>
+              <span class="text-shopee-600 font-bold">HH ${escapeHtml(item.commissionRate || 0)}%</span>
+              <span>Đã bán ${escapeHtml(formatSales(item.sales))}</span>
+            </div>
+            <div class="mt-1">${mediaBadge}</div>
+          </div>
+          <button
+            type="button"
+            class="btn-remove-cart-item p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition"
+            data-cart-key="${escapeHtml(key)}"
+            title="Xóa khỏi giỏ"
+          >
+            <i data-lucide="trash-2" class="w-4 h-4"></i>
+          </button>
+        </div>
+      `;
+    })
+    .join("");
+  refreshIcons();
+}
+
+function renderUploadedClipsList() {
+  if (!els.studioUploadedClipsList) return;
+  if (!state.uploadedUserClips.length) {
+    els.studioUploadedClipsList.innerHTML = `<span>Chưa có clip riêng nào (tùy chọn, tối đa 25MB/clip).</span>`;
+    return;
+  }
+  els.studioUploadedClipsList.innerHTML = state.uploadedUserClips
+    .map(
+      (c) => `
+      <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+        <span>🎥 ${escapeHtml(c.filename)}</span>
+        <button type="button" class="btn-remove-uploaded-clip text-emerald-600 hover:text-red-600" data-clip-id="${escapeHtml(c.clip_id)}" title="Gỡ clip">✕</button>
+      </span>
+    `
+    )
+    .join("");
+}
+
+async function handleUploadUserClips(files) {
+  for (const file of files) {
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      showToast(`Đang tải lên ${file.name}...`, "success", 2200);
+      const res = await apiFetch("/api/videos/upload-clip", {
+        method: "POST",
+        body: fd,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Tải clip thất bại (HTTP ${res.status})`);
+      }
+      state.uploadedUserClips.push({
+        clip_id: data.clip_id,
+        filename: data.filename || file.name,
+        size_bytes: data.size_bytes || file.size,
+      });
+      renderUploadedClipsList();
+      showToast(`Đã tải lên clip thật: ${data.filename || file.name}!`);
+    } catch (err) {
+      showToast(err.message || `Không thể tải ${file.name}.`, "error", 4500);
+    }
+  }
+}
+
+async function discoverCartMediaStats(forceDeepScan = false) {
+  if (!state.videoCart.length) return;
+  if (forceDeepScan && els.btnScanMoreShops) {
+    els.btnScanMoreShops.disabled = true;
+    showToast("Đang quét thêm video review thật từ top shop bán chạy cùng sản phẩm...", "success", 2800);
+  }
+  try {
+    const res = await apiFetch("/api/videos/discover-media", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        products: state.videoCart,
+        sibling_products: state.allProducts || [],
+        max_shops: forceDeepScan ? 7 : 5,
+      }),
+    });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    for (const m of data.media || []) {
+      const mk = `${m.shopId || ""}_${m.itemId || ""}`;
+      state.studioMediaStats[mk] = m;
+    }
+    renderStudioCartList();
+    if (forceDeepScan) {
+      showToast("Đã cập nhật danh sách cảnh quay thật từ đa shop!");
+    }
+  } catch {
+    // Silent fallback
+  } finally {
+    if (els.btnScanMoreShops) els.btnScanMoreShops.disabled = false;
+  }
+}
+
+function switchStudioTab(tabName) {
+  state.studioActiveTab = tabName === "jobs" ? "jobs" : "queue";
+  const isQueue = state.studioActiveTab === "queue";
+
+  if (els.tabPanelStudioQueue) els.tabPanelStudioQueue.classList.toggle("hidden", !isQueue);
+  if (els.tabPanelStudioJobs) els.tabPanelStudioJobs.classList.toggle("hidden", isQueue);
+
+  if (els.tabBtnStudioQueue) {
+    els.tabBtnStudioQueue.className = isQueue
+      ? "px-3.5 py-2 text-xs sm:text-sm font-bold border-b-2 border-shopee-500 text-shopee-600 transition"
+      : "px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 transition";
+  }
+  if (els.tabBtnStudioJobs) {
+    els.tabBtnStudioJobs.className = !isQueue
+      ? "px-3.5 py-2 text-xs sm:text-sm font-bold border-b-2 border-shopee-500 text-shopee-600 transition"
+      : "px-3.5 py-2 text-xs sm:text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 transition";
+  }
+
+  if (!isQueue) {
+    fetchPublishJobs(false);
+  } else {
+    renderStudioCartList();
+  }
+}
+
+function openVideoStudioModal(initialTab = "queue") {
+  if (els.studioSubIdInput && els.subIdInput && !els.studioSubIdInput.value.trim()) {
+    els.studioSubIdInput.value = els.subIdInput.value.trim();
+  }
+  renderStudioCartList();
+  renderUploadedClipsList();
+  switchStudioTab(initialTab);
+  if (els.videoStudioModal) {
+    els.videoStudioModal.classList.remove("hidden");
+    refreshIcons();
+  }
+  discoverCartMediaStats();
+  fetchPublishJobs(false);
+  startStudioPolling();
+}
+
+function closeVideoStudioModal() {
+  if (els.videoStudioModal) {
+    els.videoStudioModal.classList.add("hidden");
+  }
+  stopStudioPolling();
+}
+
+function startStudioPolling() {
+  stopStudioPolling();
+  state.studioPollTimer = setInterval(() => {
+    if (els.videoStudioModal && !els.videoStudioModal.classList.contains("hidden")) {
+      fetchPublishJobs(false);
+    }
+  }, 3000);
+}
+
+function stopStudioPolling() {
+  if (state.studioPollTimer) {
+    clearInterval(state.studioPollTimer);
+    state.studioPollTimer = null;
+  }
+}
+
+function getSelectedTargetDurationSeconds() {
+  const raw = Number(els.studioDurationInput?.value);
+  const unit = els.studioDurationUnit ? els.studioDurationUnit.value : "seconds";
+  if (Number.isNaN(raw) || raw <= 0) return 30;
+  const secs = unit === "minutes" ? raw * 60 : raw;
+  return Math.round(Math.max(10, Math.min(180, secs)) * 10) / 10;
+}
+
+function updateStudioDurationUI() {
+  const secs = getSelectedTargetDurationSeconds();
+  const scenes = Math.max(4, Math.min(20, Math.round(secs / 4.2)));
+  const words = Math.round(secs * 3.5);
+  if (els.studioDurationHint) {
+    els.studioDurationHint.textContent = `≈ ${scenes} phân cảnh • ~${words} từ (${Math.round(secs)}s)`;
+  }
+  document.querySelectorAll(".studio-duration-preset").forEach((btn) => {
+    const isMatch = Math.abs(Number(btn.dataset.seconds) - secs) < 0.5;
+    btn.className = isMatch
+      ? "studio-duration-preset px-2.5 py-1.5 rounded-lg border border-shopee-500 bg-shopee-50 text-shopee-700 font-bold transition"
+      : "studio-duration-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition";
+  });
+}
+
+async function startBatchGenerateVideos() {
+  if (state.isGeneratingVideos) return;
+  if (!state.videoCart.length) {
+    showToast("Giỏ sản phẩm Video đang trống. Hãy chọn ít nhất 1 sản phẩm!", "error");
+    return;
+  }
+
+  const platforms = Array.from(document.querySelectorAll(".studio-platform-cb:checked")).map((cb) => cb.value);
+  if (!platforms.length) {
+    showToast("Vui lòng chọn ít nhất 1 nền tảng đăng video.", "error");
+    return;
+  }
+
+  const publishMode =
+    document.querySelector('input[name="studio-publish-mode"]:checked')?.value || "auto";
+  const voice = els.studioVoiceSelect ? els.studioVoiceSelect.value : "vi-VN-HoaiMyNeural";
+  const subId = (els.studioSubIdInput ? els.studioSubIdInput.value : "").trim();
+  const targetDurationSeconds = getSelectedTargetDurationSeconds();
+  const includeBgm = els.studioIncludeBgm ? Boolean(els.studioIncludeBgm.checked) : true;
+  const preferReviewVideos = els.studioPreferReviewVideos
+    ? Boolean(els.studioPreferReviewVideos.checked)
+    : true;
+  const contentAngle = els.studioContentAngle ? els.studioContentAngle.value : "auto_rotate";
+  const userClipIds = state.uploadedUserClips.map((c) => c.clip_id);
+  const delayMin = Math.max(0, Number(els.studioDelayMin?.value ?? 3));
+  const delayMax = Math.max(delayMin, Number(els.studioDelayMax?.value ?? 5));
+  const manualConfirm = Boolean(els.studioManualConfirm?.checked);
+  const tiktokToken = (els.studioTiktokToken ? els.studioTiktokToken.value : "").trim();
+  const tiktokPostMode = els.studioTiktokPostMode ? els.studioTiktokPostMode.value : "DIRECT_POST";
+  const autoStartPublish = Boolean(els.studioAutoStartPublish?.checked);
+
+  state.isGeneratingVideos = true;
+  if (els.btnStartBatchGenerate) els.btnStartBatchGenerate.disabled = true;
+  if (els.btnGenIcon) els.btnGenIcon.classList.add("hidden");
+  if (els.btnGenSpinner) els.btnGenSpinner.classList.remove("hidden");
+  if (els.btnGenLabel) els.btnGenLabel.textContent = "Đang khởi tạo hàng đợi dựng Video...";
+
+  try {
+    const res = await apiFetch("/api/videos/batch-generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        products: state.videoCart,
+        sub_id: subId,
+        voice,
+        platforms,
+        publish_mode: publishMode,
+        delay_min_minutes: delayMin,
+        delay_max_minutes: delayMax,
+        manual_confirm: manualConfirm,
+        tiktok_access_token: tiktokToken,
+        tiktok_post_mode: tiktokPostMode,
+        target_duration_seconds: targetDurationSeconds,
+        include_bgm: includeBgm,
+        prefer_review_videos: preferReviewVideos,
+        content_angle: contentAngle,
+        sibling_products: state.allProducts || [],
+        user_clip_ids: userClipIds,
+        auto_start_publish: autoStartPublish,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Không thể khởi tạo dựng video (HTTP ${res.status})`);
+    }
+    showToast(`Đã đưa ${data.count || state.videoCart.length} sản phẩm vào xưởng dựng Video AI!`, "success", 4500);
+    switchStudioTab("jobs");
+    await fetchPublishJobs(false);
+  } catch (err) {
+    showToast(err.message || "Lỗi khởi tạo dựng Video.", "error", 5000);
+  } finally {
+    state.isGeneratingVideos = false;
+    if (els.btnStartBatchGenerate) els.btnStartBatchGenerate.disabled = false;
+    if (els.btnGenIcon) els.btnGenIcon.classList.remove("hidden");
+    if (els.btnGenSpinner) els.btnGenSpinner.classList.add("hidden");
+    if (els.btnGenLabel) els.btnGenLabel.textContent = "Bắt đầu Dựng Video Hàng Loạt";
+  }
+}
+
+async function fetchPublishJobs(showFeedback = false) {
+  try {
+    const res = await apiFetch("/api/publish/jobs");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.publishJobs = Array.isArray(data.jobs) ? data.jobs : [];
+    state.bridgeStatus = data.bridge_status || { connected: false, publish_connected: false };
+
+    if (els.tabJobsCount) els.tabJobsCount.textContent = String(state.publishJobs.length);
+    updateStudioBridgeBadge();
+
+    // Avoid re-rendering DOM while the user is actively typing inside a job caption/pinned textarea
+    const activeEl = document.activeElement;
+    const isEditingJobField =
+      activeEl &&
+      els.studioJobsList &&
+      els.studioJobsList.contains(activeEl) &&
+      (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT");
+    if (!isEditingJobField || showFeedback) {
+      renderPublishJobs();
+    }
+    if (showFeedback) {
+      showToast("Đã cập nhật tiến độ hàng đợi Video.");
+    }
+  } catch {
+    // Ignore transient polling errors
+  }
+}
+
+function updateStudioBridgeBadge() {
+  if (!els.studioBridgeBadge) return;
+  const connected = Boolean(state.bridgeStatus?.publish_connected || state.bridgeStatus?.connected);
+  if (connected) {
+    els.studioBridgeBadge.className =
+      "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200";
+    els.studioBridgeBadge.textContent = "🟢 Chrome Extension Bridge sẵn sàng đăng";
+  } else {
+    els.studioBridgeBadge.className =
+      "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold bg-amber-100 text-amber-800 border border-amber-200";
+    els.studioBridgeBadge.textContent = "🟠 Extension Bridge offline (hoặc dùng TikTok API / tải .zip)";
+  }
+}
+
+function getJobStatusBadgeHtml(status) {
+  const map = {
+    queued: {
+      cls: "bg-slate-100 text-slate-700 border-slate-200",
+      label: "⏳ Đang xếp hàng",
+    },
+    generating: {
+      cls: "bg-blue-50 text-blue-700 border-blue-200 animate-pulse",
+      label: "🎬 Đang dựng video AI...",
+    },
+    ready: {
+      cls: "bg-amber-50 text-amber-800 border-amber-200",
+      label: "✅ Đã dựng xong • Chờ đăng",
+    },
+    processing: {
+      cls: "bg-indigo-50 text-indigo-700 border-indigo-200 animate-pulse",
+      label: "🚀 Đang tự động đăng...",
+    },
+    published: {
+      cls: "bg-emerald-50 text-emerald-700 border-emerald-200",
+      label: "🎉 Đã đăng thành công",
+    },
+    failed: {
+      cls: "bg-red-50 text-red-700 border-red-200",
+      label: "❌ Thất bại",
+    },
+  };
+  const info = map[status] || map.queued;
+  return `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold border ${info.cls}">${info.label}</span>`;
+}
+
+function formatPlatformLabel(p) {
+  if (p === "tiktok") return "TikTok";
+  if (p === "shopee_video") return "Shopee Video";
+  if (p === "facebook_reels") return "Facebook Reels";
+  return p;
+}
+
+function renderPublishJobs() {
+  if (!els.studioJobsList) return;
+  if (!state.publishJobs.length) {
+    els.studioJobsList.innerHTML = `
+      <div class="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-10 text-center space-y-2">
+        <p class="text-sm font-semibold text-slate-700">Chưa có tác vụ dựng hoặc đăng Video nào</p>
+        <p class="text-xs text-slate-500">Chuyển sang tab <strong>1. Giỏ sản phẩm &amp; Cấu hình</strong> để bắt đầu dựng video hàng loạt.</p>
+      </div>
+    `;
+    return;
+  }
+
+  els.studioJobsList.innerHTML = state.publishJobs
+    .map((job) => {
+      const prod = job.product_info || {};
+      const prodName = prod.productName || job.job_id;
+      const hasVideo = Boolean(job.video_url) && ["ready", "processing", "published", "failed"].includes(job.status);
+      const isPreviewOpen = state.openPreviewJobIds.has(job.job_id);
+      const platformBadges = (job.platforms || [])
+        .map((p) => {
+          const pRes = (job.platform_results && job.platform_results[p]) || {};
+          const pStatus = pRes.status || "pending";
+          const color =
+            pStatus === "published"
+              ? "bg-emerald-100 text-emerald-800 border-emerald-200"
+              : pStatus === "waiting_manual_confirm"
+              ? "bg-amber-100 text-amber-800 border-amber-200"
+              : pStatus === "failed"
+              ? "bg-red-100 text-red-700 border-red-200"
+              : pStatus === "processing"
+              ? "bg-blue-100 text-blue-700 border-blue-200"
+              : "bg-slate-100 text-slate-600 border-slate-200";
+          const urlPart = pRes.post_url
+            ? ` <a href="${escapeHtml(pRes.post_url)}" target="_blank" rel="noopener noreferrer" class="underline ml-1">Xem</a>`
+            : "";
+          return `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[10.5px] font-semibold border ${color}">${escapeHtml(
+            formatPlatformLabel(p)
+          )}: ${escapeHtml(pStatus)}${urlPart}</span>`;
+        })
+        .join("");
+
+      const schedText = job.schedule_time
+        ? new Date(job.schedule_time).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })
+        : "";
+
+      return `
+        <div class="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 shadow-2xs">
+          <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div class="flex items-start gap-3 min-w-0">
+              <img
+                src="${escapeHtml(prod.imageUrl || "")}"
+                alt=""
+                class="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
+              />
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  ${getJobStatusBadgeHtml(job.status)}
+                  ${
+                    schedText && job.publish_mode === "auto"
+                      ? `<span class="text-[11px] text-slate-500">Lịch dự kiến: <strong>${escapeHtml(schedText)}</strong> (giãn cách ${escapeHtml(
+                          job.delay_minutes
+                        )}p)</span>`
+                      : ""
+                  }
+                  ${
+                    job.duration_seconds > 0
+                      ? `<span class="text-[11px] text-slate-500">⏱ ${escapeHtml(job.duration_seconds)}s${
+                          job.scene_count > 0 ? ` • 🎬 ${escapeHtml(job.scene_count)} cảnh` : ""
+                        }${job.real_video_scenes > 0 ? ` (${escapeHtml(job.real_video_scenes)} clip thật)` : ""}${
+                          job.include_bgm ? " • 🎵 BGM" : ""
+                        }</span>`
+                      : job.target_duration_seconds
+                      ? `<span class="text-[11px] text-slate-500">🎯 Mục tiêu ${escapeHtml(job.target_duration_seconds)}s</span>`
+                      : ""
+                  }
+                </div>
+                <p class="text-xs sm:text-sm font-bold text-slate-900 line-clamp-2">${escapeHtml(prodName)}</p>
+                <div class="flex flex-wrap items-center gap-1.5">${platformBadges}</div>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              ${
+                hasVideo
+                  ? `
+                <button
+                  type="button"
+                  class="btn-job-toggle-preview inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition"
+                  data-job-id="${escapeHtml(job.job_id)}"
+                >
+                  <i data-lucide="play-circle" class="w-3.5 h-3.5 text-shopee-600"></i>
+                  <span>${isPreviewOpen ? "Ẩn Video" : "Xem trước"}</span>
+                </button>
+                <a
+                  href="${escapeHtml(job.video_url)}"
+                  download="${escapeHtml(job.job_id)}.mp4"
+                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition"
+                >
+                  <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                  <span>MP4</span>
+                </a>
+                <button
+                  type="button"
+                  class="btn-job-publish-now inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
+                  data-job-id="${escapeHtml(job.job_id)}"
+                >
+                  <i data-lucide="send" class="w-3.5 h-3.5"></i>
+                  <span>Đăng ngay</span>
+                </button>
+              `
+                  : ""
+              }
+              <button
+                type="button"
+                class="btn-job-delete p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition"
+                data-job-id="${escapeHtml(job.job_id)}"
+                title="Xóa tác vụ"
+              >
+                <i data-lucide="trash-2" class="w-4 h-4"></i>
+              </button>
+            </div>
+          </div>
+
+          ${
+            job.error_message
+              ? `<div class="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">${escapeHtml(
+                  job.error_message
+                )}</div>`
+              : ""
+          }
+
+          ${
+            hasVideo && isPreviewOpen
+              ? `
+            <div class="rounded-xl bg-slate-950 p-3 flex justify-center">
+              <video
+                src="${escapeHtml(job.video_url)}"
+                controls
+                playsinline
+                class="max-h-[420px] rounded-xl shadow-lg bg-black"
+              ></video>
+            </div>
+          `
+              : ""
+          }
+
+          ${
+            hasVideo
+              ? `
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-100 text-xs">
+              <div class="space-y-1">
+                <label class="font-semibold text-slate-700">Caption + Hashtag (có thể sửa trước khi đăng):</label>
+                <textarea
+                  id="job-caption-${escapeHtml(job.job_id)}"
+                  rows="3"
+                  class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+                >${escapeHtml(job.caption || "")}</textarea>
+              </div>
+              <div class="space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <label class="font-semibold text-slate-700">Bình luận ghim (kèm link Affiliate):</label>
+                  <button
+                    type="button"
+                    class="btn-job-copy-pinned inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-50 hover:bg-orange-100 text-shopee-700 border border-orange-200 text-[11px] font-bold transition"
+                    data-job-id="${escapeHtml(job.job_id)}"
+                  >
+                    <i data-lucide="copy" class="w-3 h-3"></i>
+                    <span>Copy bình luận ghim</span>
+                  </button>
+                </div>
+                <textarea
+                  id="job-pinned-${escapeHtml(job.job_id)}"
+                  rows="3"
+                  class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+                >${escapeHtml(job.pinned_comment || "")}</textarea>
+              </div>
+            </div>
+            <div class="flex justify-end">
+              <button
+                type="button"
+                class="btn-job-save-copy inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
+                data-job-id="${escapeHtml(job.job_id)}"
+              >
+                <i data-lucide="save" class="w-3.5 h-3.5"></i>
+                <span>Lưu Caption &amp; Bình luận ghim</span>
+              </button>
+            </div>
+          `
+              : ""
+          }
+        </div>
+      `;
+    })
+    .join("");
+  refreshIcons();
+}
+
+async function handleSaveJobCopy(jobId) {
+  const capEl = document.getElementById(`job-caption-${jobId}`);
+  const pinEl = document.getElementById(`job-pinned-${jobId}`);
+  if (!capEl || !pinEl) return;
+
+  try {
+    const res = await apiFetch(`/api/publish/jobs/${encodeURIComponent(jobId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        caption: capEl.value,
+        pinned_comment: pinEl.value,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    showToast("Đã lưu thay đổi Caption & Bình luận ghim!");
+    await fetchPublishJobs(false);
+  } catch (err) {
+    showToast(err.message || "Không thể lưu nội dung.", "error");
+  }
+}
+
+async function handleCopyJobPinnedComment(jobId) {
+  const pinEl = document.getElementById(`job-pinned-${jobId}`);
+  const job = state.publishJobs.find((j) => j.job_id === jobId);
+  const text = (pinEl ? pinEl.value : job?.pinned_comment || "").trim();
+  if (!text) {
+    showToast("Bình luận ghim đang trống.", "error");
+    return;
+  }
+  await copyToClipboard(text);
+  showToast("Đã copy nhanh Bình luận ghim (có sẵn link Affiliate)!");
+}
+
+async function handlePublishJobNow(jobId) {
+  try {
+    showToast("Đang gửi lệnh đăng video lên các kênh đã chọn...", "success", 3500);
+    const res = await apiFetch(`/api/publish/jobs/${encodeURIComponent(jobId)}/publish-now`, {
+      method: "POST",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Đăng video thất bại (HTTP ${res.status})`);
+    }
+    showToast("Hoàn tất gửi tác vụ đăng video!");
+    await fetchPublishJobs(false);
+  } catch (err) {
+    showToast(err.message || "Đăng video thất bại.", "error", 5000);
+    await fetchPublishJobs(false);
+  }
+}
+
+async function handleDeletePublishJob(jobId) {
+  try {
+    const res = await apiFetch(`/api/publish/jobs/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) return;
+    state.openPreviewJobIds.delete(jobId);
+    showToast("Đã xóa tác vụ video.");
+    await fetchPublishJobs(false);
+  } catch {
+    showToast("Không thể xóa tác vụ.", "error");
+  }
+}
+
+async function startBatchPublishAll() {
+  const delayMin = Math.max(0, Number(els.studioDelayMin?.value ?? 3));
+  const delayMax = Math.max(delayMin, Number(els.studioDelayMax?.value ?? 5));
+  try {
+    const res = await apiFetch("/api/publish/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        delay_min_minutes: delayMin,
+        delay_max_minutes: delayMax,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Không thể bắt đầu đăng hàng loạt (HTTP ${res.status})`);
+    }
+    showToast(data.message || "Đã kích hoạt hàng đợi đăng tự động!", "success", 4500);
+    await fetchPublishJobs(false);
+  } catch (err) {
+    showToast(err.message || "Lỗi khởi chạy đăng hàng loạt.", "error", 5000);
+  }
+}
+
+async function downloadAllVideosZip() {
+  if (state.isDownloadingZip) return;
+  state.isDownloadingZip = true;
+  if (els.btnDownloadAllZip) els.btnDownloadAllZip.disabled = true;
+  try {
+    const res = await apiFetch("/api/videos/download-zip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_ids: [] }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Tải file .zip thất bại (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get("content-disposition") || "";
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const filename = match ? match[1] : "shopee_affiliate_videos.zip";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Đã tải xuống ${filename} kèm file Caption & Bình luận ghim!`);
+  } catch (err) {
+    showToast(err.message || "Không thể tải file .zip.", "error", 5000);
+  } finally {
+    state.isDownloadingZip = false;
+    if (els.btnDownloadAllZip) els.btnDownloadAllZip.disabled = false;
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  loadVideoCart();
   refreshIcons();
   bindEvents();
   fetchHealthStatus();
