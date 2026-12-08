@@ -65,69 +65,95 @@ async function findShopeeAffiliateTab() {
 // Executed inside the MAIN world of affiliate.shopee.vn so Shopee's native JS SDK signs x-sap-ri & x-sap-sec
 async function runInPageSearch(keywords, limit) {
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pageLimit = Math.min(50, Math.max(20, Number(limit) || 50));
 
-  const fetchOne = async (kw) => {
-    const trySort = async (sortType) => {
-      const url =
-        "/api/v3/offer/product/list" +
-        "?list_type=0&keyword=" +
-        encodeURIComponent(kw) +
-        "&sort_type=" +
-        sortType +
-        "&page_offset=0&page_limit=" +
-        limit +
-        "&client_type=1";
+  // Fetch a single page using Shopee Affiliate's default relevance order (sort_type=1, no forced commission sort)
+  const fetchPage = async (kw, pageIndex) => {
+    const pageOffset = pageIndex * pageLimit;
+    const url =
+      "/api/v3/offer/product/list" +
+      "?list_type=0&keyword=" +
+      encodeURIComponent(kw) +
+      "&sort_type=1" +
+      "&page_offset=" +
+      pageOffset +
+      "&page_limit=" +
+      pageLimit +
+      "&client_type=1";
 
+    try {
+      const resp = await fetch(url, {
+        method: "GET",
+        credentials: "include",
+        headers: {
+          "Affiliate-Program-Type": "1",
+          Accept: "application/json",
+        },
+      });
+      const text = await resp.text();
+      let data = null;
       try {
-        const resp = await fetch(url, {
-          method: "GET",
-          credentials: "include",
-          headers: {
-            "Affiliate-Program-Type": "1",
-            Accept: "application/json",
-          },
-        });
-        const text = await resp.text();
-        let data = null;
-        try {
-          data = JSON.parse(text);
-        } catch {
-          data = null;
-        }
-        return {
-          status: resp.status,
-          url: resp.url || location.href,
-          data,
-          text: text.slice(0, 300),
-        };
-      } catch (err) {
-        return {
-          status: 0,
-          url: location.href,
-          data: null,
-          text: String(err),
-        };
+        data = JSON.parse(text);
+      } catch {
+        data = null;
       }
-    };
-
-    let res = await trySort(5);
-    const list5 =
-      res.data && res.data.data && Array.isArray(res.data.data.list)
-        ? res.data.data.list
-        : [];
-    if (res.status === 200 && res.data && res.data.code === 0 && list5.length === 0) {
-      await delay(200);
-      res = await trySort(1);
+      return {
+        status: resp.status,
+        url: resp.url || location.href,
+        data,
+        text: text.slice(0, 300),
+      };
+    } catch (err) {
+      return {
+        status: 0,
+        url: location.href,
+        data: null,
+        text: String(err),
+      };
     }
-    return { keyword: kw, ...res };
   };
 
   const outputs = [];
   for (let i = 0; i < keywords.length; i++) {
-    if (i > 0) {
-      await delay(350);
+    const kw = keywords[i];
+    // Primary keyword: scan 3 pages (page 1..3 -> up to 150 items); expanded keywords: 1 page (50 items)
+    const maxPages = i === 0 ? 3 : 1;
+    const mergedList = [];
+    let lastResp = null;
+
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      if (i > 0 || pageIdx > 0) {
+        await delay(300);
+      }
+      const res = await fetchPage(kw, pageIdx);
+      lastResp = res;
+
+      if (res.status !== 200 || !res.data || res.data.code !== 0 || res.data.error) {
+        break;
+      }
+      const pageItems =
+        res.data.data && Array.isArray(res.data.data.list)
+          ? res.data.data.list
+          : [];
+      mergedList.push(...pageItems);
+
+      // Stop early if Shopee returned fewer items than pageLimit (no more pages)
+      if (pageItems.length < pageLimit) {
+        break;
+      }
     }
-    outputs.push(await fetchOne(keywords[i]));
+
+    if (mergedList.length > 0 && lastResp) {
+      outputs.push({
+        keyword: kw,
+        status: 200,
+        url: lastResp.url,
+        data: { code: 0, data: { list: mergedList } },
+        text: "",
+      });
+    } else if (lastResp) {
+      outputs.push({ keyword: kw, ...lastResp });
+    }
   }
   return outputs;
 }

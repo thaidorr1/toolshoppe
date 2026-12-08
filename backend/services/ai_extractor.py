@@ -59,8 +59,11 @@ Hãy quan sát thật kỹ hình ảnh sản phẩm và phân tích chi tiết:
 
 Dựa trên phân tích đó, hãy trả về JSON đúng cấu trúc:
 - product_name: Tên sản phẩm đầy đủ, rõ ràng, tự nhiên bằng tiếng Việt.
-- main_keyword: Từ khóa tìm kiếm chính xác nhất trên Shopee (dài 3-6 từ, cụ thể, KHÔNG quá chung chung kiểu "áo đẹp" hay "đồ gia dụng").
-- alternative_keywords: Đúng 3 từ khóa mở rộng ở mức độ vừa phải (bỏ bớt các tính từ quá hẹp, kết hợp từ đồng nghĩa/phong cách/công dụng để tăng độ phủ tìm được 20-40 sản phẩm tương tự). Ví dụ với "Áo thun đại bàng cờ Mỹ" -> ["áo thun đại bàng", "áo thun in hình cờ mỹ", "áo thun unisex retro"].
+- main_keyword: Từ khóa tìm kiếm chính xác nhất trên Shopee (dài 2-6 từ, cụ thể, KHÔNG quá chung chung kiểu "áo đẹp" hay "đồ gia dụng").
+- alternative_keywords: Đúng 2 từ khóa đồng nghĩa hoặc sát với mặt hàng người mua thường gõ nhất trên Shopee.
+  QUY TẮC BẮT BUỘC:
+  * TUYỆT ĐỐI KHÔNG cắt rời từ ghép tiếng Việt làm biến đổi nghĩa (ví dụ: "bao lì xì" KHÔNG ĐƯỢC tách thành "bao lì" hay "bao xì"; "dầu gội đầu" KHÔNG ĐƯỢC tách thành "dầu gội" hay "gội đầu").
+  * Ví dụ tốt: "bao lì xì" -> ["bao lì xì tết", "phong bao lì xì"]; "Áo thun đại bàng cờ Mỹ" -> ["áo thun in hình đại bàng", "áo phông đại bàng unisex"].
 """
 
 TEXT_EXTRACTION_PROMPT_TEMPLATE = """Bạn là chuyên gia tối ưu từ khóa tìm kiếm sản phẩm trên Shopee Việt Nam.
@@ -70,9 +73,15 @@ TEXT_EXTRACTION_PROMPT_TEMPLATE = """Bạn là chuyên gia tối ưu từ khóa 
 Hãy thực hiện:
 1. Loại bỏ toàn bộ từ rác quảng cáo, khuyến mãi, ký tự đặc biệt (ví dụ: [Mã giảm giá], [FREESHIP], Freeship, Chính hãng, Hoàn xu, Sale, Hot trend, Giảm sốc, Giá rẻ, emoji, dấu ngoặc vuông...).
 2. Chuẩn hóa tên sản phẩm rõ ràng, đúng trọng tâm bằng tiếng Việt.
-3. Tạo 1 từ khóa tìm kiếm chính xác nhất trên Shopee (3-6 từ).
-4. Tạo đúng 3 từ khóa mở rộng ở mức độ vừa phải (bỏ bớt tính từ quá hẹp, dùng từ đồng nghĩa / phong cách / công dụng để tăng độ phủ tìm được nhiều shop bán sản phẩm tương tự).
-   Ví dụ: với "Áo thun đại bàng cờ Mỹ" -> ["áo thun đại bàng", "áo thun in hình cờ mỹ", "áo thun unisex retro"].
+3. Tạo 1 từ khóa tìm kiếm chính xác nhất trên Shopee (giữ nguyên danh từ ghép tiếng Việt cốt lõi).
+4. Tạo đúng 2 từ khóa đồng nghĩa hoặc sát với mặt hàng người mua tìm nhất trên Shopee.
+   QUY TẮC BẮT BUỘC:
+   - TUYỆT ĐỐI KHÔNG cắt rời từ ghép tiếng Việt làm biến đổi nghĩa (ví dụ: "bao lì xì" KHÔNG ĐƯỢC tách thành "bao lì", "bao xì"; "dầu gội đầu" KHÔNG tách thành "dầu gội", "gội đầu").
+   - Mỗi từ khóa mở rộng phải là cụm từ hoàn chỉnh có nghĩa mà người Việt thực sự gõ khi mua hàng.
+   - Ví dụ chuẩn:
+     * "bao lì xì" -> ["bao lì xì tết", "phong bao lì xì"]
+     * "dầu gội đầu nam" -> ["dầu gội nam hương nước hoa", "dầu gội sạch gàu cho nam"]
+     * "Áo thun đại bàng cờ Mỹ" -> ["áo thun in hình đại bàng", "áo phông đại bàng unisex"]
 
 Trả về JSON đúng cấu trúc schema đã định nghĩa.
 """
@@ -151,14 +160,34 @@ def _parse_structured_response(response: Any) -> KeywordExtractionResult:
     return KeywordExtractionResult.model_validate_json(text)
 
 
+def _is_meaningless_fragment(main_kw: str, candidate: str) -> bool:
+    """Reject candidate keywords that are merely chopped subsets/fragments of Vietnamese compound words."""
+    main_tokens = [t for t in re.split(r"\s+", main_kw.strip().lower()) if t]
+    cand_tokens = [t for t in re.split(r"\s+", candidate.strip().lower()) if t]
+    if not cand_tokens:
+        return True
+    # Reject single-word fragments when main keyword has 2+ words
+    if len(main_tokens) >= 2 and len(cand_tokens) < 2:
+        return True
+    # Reject any shorter strict subset of a 2..4-word main keyword (e.g. "bao lì", "bao xì" from "bao lì xì";
+    # "dầu gội", "gội đầu" from "dầu gội đầu")
+    if len(main_tokens) <= 4 and len(cand_tokens) < len(main_tokens):
+        if all(tok in main_tokens for tok in cand_tokens):
+            return True
+    return False
+
+
 def _clean_alternative_keywords(main_kw: str, alts: list[str], max_count: int = 2) -> list[str]:
     cleaned: list[str] = []
     seen = {main_kw.strip().lower()}
     for kw in alts:
         val = " ".join(str(kw).split()).strip()
-        if val and val.lower() not in seen:
-            seen.add(val.lower())
-            cleaned.append(val)
+        if not val or val.lower() in seen:
+            continue
+        if _is_meaningless_fragment(main_kw, val):
+            continue
+        seen.add(val.lower())
+        cleaned.append(val)
         if len(cleaned) >= max_count:
             break
     return cleaned
@@ -188,22 +217,14 @@ def _regex_fallback_extract(raw_text: str, expand: bool = True) -> KeywordExtrac
             alternative_keywords=[],
         )
 
+    # Never chop 2-3 word Vietnamese compound nouns into broken fragments
     candidates: list[str] = []
-    if len(tokens) >= 4:
-        candidates.append(" ".join(tokens[:3]))
-        candidates.append(" ".join(tokens[:2] + tokens[-2:]))
-        candidates.append(" ".join(tokens[:2] + tokens[3:5]))
-    elif len(tokens) == 3:
-        candidates.append(" ".join(tokens[:2]))
-        candidates.append(f"{tokens[0]} {tokens[2]}")
-        candidates.append(f"{cleaned} chính hãng")
-    elif len(tokens) == 2:
-        candidates.append(f"{cleaned} cao cấp")
-        candidates.append(f"{cleaned} giá tốt")
-        candidates.append(tokens[0])
+    if len(tokens) >= 5:
+        candidates.append(" ".join(tokens[:4]))
+        candidates.append(f"{' '.join(tokens[:3])} cao cấp")
     else:
-        candidates.append(f"{cleaned} cao cấp")
-        candidates.append(f"{cleaned} hot trend")
+        candidates.append(f"{main_keyword} cao cấp")
+        candidates.append(f"{main_keyword} chính hãng")
 
     alts = _clean_alternative_keywords(main_keyword, candidates, max_count=2)
     return KeywordExtractionResult(
@@ -273,7 +294,7 @@ def extract_from_text(raw_text: str, expand: bool = True) -> KeywordExtractionRe
         )
         result = _parse_structured_response(response)
         result.alternative_keywords = _clean_alternative_keywords(
-            result.main_keyword, result.alternative_keywords, max_count=3
+            result.main_keyword, result.alternative_keywords, max_count=2
         )
         return result
     except Exception as exc:

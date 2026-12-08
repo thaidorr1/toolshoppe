@@ -354,7 +354,7 @@ async def search_high_commission(
         try:
             grouped = await shopee_client.search_keywords_grouped(
                 missing_keywords,
-                limit_per_keyword=20,
+                limit_per_keyword=50,
                 session_id=session_id,
             )
             for kw in missing_keywords:

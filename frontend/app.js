@@ -539,22 +539,24 @@ function getFilteredAndSortedProducts() {
     return true;
   });
 
-  filtered.sort((a, b) => {
-    switch (sortMode) {
-      case "estimated_commission_desc":
-        return (b.estimated_commission || 0) - (a.estimated_commission || 0);
-      case "sales_desc":
-        return (b.sales || 0) - (a.sales || 0);
-      case "price_asc":
-        return (a.priceMin || 0) - (b.priceMin || 0);
-      case "commission_rate_desc":
-      default:
-        return (
-          (b.commissionRate || 0) - (a.commissionRate || 0) ||
-          (b.estimated_commission || 0) - (a.estimated_commission || 0)
-        );
-    }
-  });
+  if (sortMode !== "default") {
+    filtered.sort((a, b) => {
+      switch (sortMode) {
+        case "estimated_commission_desc":
+          return (b.estimated_commission || 0) - (a.estimated_commission || 0);
+        case "sales_desc":
+          return (b.sales || 0) - (a.sales || 0);
+        case "price_asc":
+          return (a.priceMin || 0) - (b.priceMin || 0);
+        case "commission_rate_desc":
+        default:
+          return (
+            (b.commissionRate || 0) - (a.commissionRate || 0) ||
+            (b.estimated_commission || 0) - (a.estimated_commission || 0)
+          );
+      }
+    });
+  }
 
   return filtered;
 }
@@ -1113,7 +1115,7 @@ function bindEvents() {
     els.filterMinCommission.value = "0";
     els.filterMinSales.value = "0";
     els.filterMallPreferred.checked = false;
-    els.sortBy.value = "commission_rate_desc";
+    els.sortBy.value = "default";
     renderProducts();
   });
 

@@ -901,11 +901,13 @@ class ShopeeAffiliateClient:
     async def _search_keywords_via_bridge(
         self,
         keywords: list[str],
-        limit_per_keyword: int = 20,
+        limit_per_keyword: int = 50,
     ) -> dict[str, list[dict[str, Any]]]:
+        page_limit = min(50, max(20, int(limit_per_keyword or 50)))
         raw_responses = await extension_bridge.request_search(
             keywords=keywords,
-            limit=limit_per_keyword,
+            limit=page_limit,
+            timeout=40.0,
         )
 
         grouped: dict[str, list[dict[str, Any]]] = {kw: [] for kw in keywords}
@@ -956,24 +958,18 @@ class ShopeeAffiliateClient:
                 if parsed:
                     raw_items.append(parsed)
 
+            # Deduplicate preserving Shopee's exact natural order (NO forced commission sort)
             deduped: dict[str, dict[str, Any]] = {}
             for raw in raw_items:
                 norm = self._normalize_product(raw, matched_keyword=kw)
                 if not _is_product_relevant(norm.get("productName", ""), keywords):
                     continue
                 key = norm.get("itemId") or norm.get("productName")
-                if not key:
+                if not key or key in deduped:
                     continue
-                existing = deduped.get(key)
-                if existing is None or norm.get("commissionRate", 0) > existing.get("commissionRate", 0):
-                    deduped[key] = norm
+                deduped[key] = norm
 
-            results = list(deduped.values())
-            results.sort(
-                key=lambda x: (x.get("commissionRate", 0), x.get("estimated_commission", 0)),
-                reverse=True,
-            )
-            grouped[kw] = results[:limit_per_keyword]
+            grouped[kw] = list(deduped.values())[:150]
             print(
                 f"[SHOPEE_DEBUG] source=extension_bridge kw={kw!r} raw={len(raw_items)} kept={len(grouped[kw])}",
                 flush=True,
@@ -1395,33 +1391,23 @@ class ShopeeAffiliateClient:
     def merge_and_rank_products(
         batches: list[list[dict[str, Any]]],
         reference_keywords: list[str] | None = None,
+        max_items: int = 150,
     ) -> list[dict[str, Any]]:
-        """Deduplicate by itemId and rank by highest commissionRate and estimated_commission."""
+        """Deduplicate by itemId while preserving Shopee's exact natural order (primary keyword first, up to 150 items)."""
         deduped: dict[str, dict[str, Any]] = {}
         for batch in batches:
             for item in batch:
                 item_id = item.get("itemId")
-                if not item_id:
+                if not item_id or item_id in deduped:
                     continue
                 if reference_keywords and not _is_product_relevant(
                     str(item.get("productName", "")),
                     reference_keywords,
                 ):
                     continue
-                existing = deduped.get(item_id)
-                if existing is None or item.get("commissionRate", 0) > existing.get("commissionRate", 0):
-                    deduped[item_id] = item
+                deduped[item_id] = item
 
-        merged = list(deduped.values())
-        merged.sort(
-            key=lambda x: (
-                x.get("commissionRate", 0),
-                x.get("estimated_commission", 0),
-                x.get("sales", 0),
-            ),
-            reverse=True,
-        )
-        return merged
+        return list(deduped.values())[:max_items]
 
     async def search_multi_keywords(
         self,
