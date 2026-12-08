@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import time
+import unicodedata
 from typing import Any
 
 import httpx
@@ -53,17 +54,17 @@ class KeywordExtractionResult(BaseModel):
 IMAGE_EXTRACTION_PROMPT = """Bạn là chuyên gia tìm kiếm sản phẩm trên sàn thương mại điện tử Shopee Việt Nam.
 Hãy quan sát thật kỹ hình ảnh sản phẩm và phân tích chi tiết:
 1. Loại sản phẩm chính xác là gì?
-2. Kiểu dáng, thiết kế, màu sắc hoặc cấu tạo đặc trưng.
-3. Chất liệu và công dụng chính.
-4. Các đặc điểm nhận diện nổi bật (nhãn hiệu nếu nhìn rõ, tính năng đặc biệt, phiên bản).
+2. Thương hiệu / nhãn hiệu (nếu nhìn thấy) và mã model / dung tích / phiên bản (VD: B5, SPF50, 236ml...).
+3. Kiểu dáng, chất liệu và công dụng chính.
 
 Dựa trên phân tích đó, hãy trả về JSON đúng cấu trúc:
 - product_name: Tên sản phẩm đầy đủ, rõ ràng, tự nhiên bằng tiếng Việt.
-- main_keyword: Từ khóa tìm kiếm chính xác nhất trên Shopee (dài 2-6 từ, cụ thể, KHÔNG quá chung chung kiểu "áo đẹp" hay "đồ gia dụng").
-- alternative_keywords: Đúng 2 từ khóa đồng nghĩa hoặc sát với mặt hàng người mua thường gõ nhất trên Shopee.
+- main_keyword: Từ khóa tìm kiếm chính xác nhất trên Shopee (dài 2-6 từ, giữ nguyên tên thương hiệu & mã model nếu có).
+- alternative_keywords: Tối đa 2 từ khóa đồng nghĩa hoặc sát với mặt hàng người mua thường gõ nhất trên Shopee.
   QUY TẮC BẮT BUỘC:
-  * TUYỆT ĐỐI KHÔNG cắt rời từ ghép tiếng Việt làm biến đổi nghĩa (ví dụ: "bao lì xì" KHÔNG ĐƯỢC tách thành "bao lì" hay "bao xì"; "dầu gội đầu" KHÔNG ĐƯỢC tách thành "dầu gội" hay "gội đầu").
-  * Ví dụ tốt: "bao lì xì" -> ["bao lì xì tết", "phong bao lì xì"]; "Áo thun đại bàng cờ Mỹ" -> ["áo thun in hình đại bàng", "áo phông đại bàng unisex"].
+  * KHÓA THƯƠNG HIỆU & MÃ MODEL: Nếu sản phẩm có tên hãng (VD: Cerave, Cetaphil, Simple, Cocoon, Anker, Baseus...) hoặc mã model (B5, SPF50, 236ml...), MỌI từ khóa mở rộng BẮT BUỘC phải giữ nguyên tên hãng / mã đó (tuyệt đối không làm rơi mất tên hãng).
+  * TUYỆT ĐỐI KHÔNG cắt rời từ ghép tiếng Việt làm biến đổi nghĩa (VD: "bao lì xì" không tách thành "bao lì" / "bao xì"; "dầu gội đầu" không tách thành "dầu gội" / "gội đầu").
+  * Nếu tên sản phẩm chi tiết từ 5 từ trở lên, chỉ sinh tối đa 1 biến thể rút gọn giữ nguyên loại sản phẩm + hãng + mã chính.
 """
 
 TEXT_EXTRACTION_PROMPT_TEMPLATE = """Bạn là chuyên gia tối ưu từ khóa tìm kiếm sản phẩm trên Shopee Việt Nam.
@@ -73,15 +74,13 @@ TEXT_EXTRACTION_PROMPT_TEMPLATE = """Bạn là chuyên gia tối ưu từ khóa 
 Hãy thực hiện:
 1. Loại bỏ toàn bộ từ rác quảng cáo, khuyến mãi, ký tự đặc biệt (ví dụ: [Mã giảm giá], [FREESHIP], Freeship, Chính hãng, Hoàn xu, Sale, Hot trend, Giảm sốc, Giá rẻ, emoji, dấu ngoặc vuông...).
 2. Chuẩn hóa tên sản phẩm rõ ràng, đúng trọng tâm bằng tiếng Việt.
-3. Tạo 1 từ khóa tìm kiếm chính xác nhất trên Shopee (giữ nguyên danh từ ghép tiếng Việt cốt lõi).
-4. Tạo đúng 2 từ khóa đồng nghĩa hoặc sát với mặt hàng người mua tìm nhất trên Shopee.
+3. Tạo 1 từ khóa tìm kiếm chính xác nhất trên Shopee (giữ nguyên danh từ ghép tiếng Việt + tên thương hiệu + mã model nếu có).
+4. Tạo tối đa 2 từ khóa mở rộng sát với mặt hàng người mua tìm nhất trên Shopee.
    QUY TẮC BẮT BUỘC:
-   - TUYỆT ĐỐI KHÔNG cắt rời từ ghép tiếng Việt làm biến đổi nghĩa (ví dụ: "bao lì xì" KHÔNG ĐƯỢC tách thành "bao lì", "bao xì"; "dầu gội đầu" KHÔNG tách thành "dầu gội", "gội đầu").
-   - Mỗi từ khóa mở rộng phải là cụm từ hoàn chỉnh có nghĩa mà người Việt thực sự gõ khi mua hàng.
-   - Ví dụ chuẩn:
-     * "bao lì xì" -> ["bao lì xì tết", "phong bao lì xì"]
-     * "dầu gội đầu nam" -> ["dầu gội nam hương nước hoa", "dầu gội sạch gàu cho nam"]
-     * "Áo thun đại bàng cờ Mỹ" -> ["áo thun in hình đại bàng", "áo phông đại bàng unisex"]
+   - KHÓA THƯƠNG HIỆU & MÃ MODEL: Nếu từ khóa gốc có tên thương hiệu (VD: Cerave, Cetaphil, Simple, Cocoon, Anker, Baseus...), mã model (B5, SPF50, 236ml...) hoặc tên riêng, TẤT CẢ từ khóa mở rộng BẮT BUỘC phải giữ nguyên tên thương hiệu / mã đó!
+     * VD đúng: "sữa rửa mặt Cerave" -> ["sữa rửa mặt Cerave cho da dầu", "sữa rửa mặt Cerave dịu nhẹ"] (KHÔNG bao giờ sinh "sữa rửa mặt dịu nhẹ" bị mất chữ Cerave).
+   - Nếu người dùng nhập tên chi tiết từ 5 từ trở lên, chỉ sinh tối đa 1 biến thể rút gọn giữ nguyên: loại sản phẩm + hãng + mã chính.
+   - TUYỆT ĐỐI KHÔNG cắt rời từ ghép tiếng Việt làm biến đổi nghĩa (VD: "bao lì xì" -> ["bao lì xì tết", "phong bao lì xì"], không tách thành "bao lì", "bao xì").
 
 Trả về JSON đúng cấu trúc schema đã định nghĩa.
 """
@@ -160,6 +159,59 @@ def _parse_structured_response(response: Any) -> KeywordExtractionResult:
     return KeywordExtractionResult.model_validate_json(text)
 
 
+_COMMON_VN_NO_DIACRITIC_WORDS = {
+    "ao", "quan", "vay", "dam", "giay", "dep", "tui", "vi", "mu", "non", "kinh",
+    "dong", "ho", "nhan", "vong", "day", "chuyen", "bong", "tai", "nghe", "loa",
+    "sac", "cap", "pin", "op", "lung", "dan", "cuong", "luc", "dien", "thoai",
+    "may", "tinh", "ban", "phim", "chuot", "quat", "den", "noi", "chao", "bep",
+    "binh", "ly", "coc", "chen", "bat", "dua", "muong", "thung", "ke", "tu",
+    "sua", "rua", "mat", "kem", "chong", "nang", "duong", "am", "son", "moi",
+    "phan", "nuoc", "hoa", "tay", "trang", "dau", "goi", "xa", "tam", "xit",
+    "thom", "mat", "na", "bao", "li", "xi", "tet", "phong", "nam", "nu", "be",
+    "tre", "em", "cho", "cua", "va", "voi", "loai", "hang", "moi", "dep", "gia",
+    "re", "cao", "tot", "sieu", "chinh", "bo", "set", "combo", "mau", "size",
+    "den", "trang", "do", "xanh", "vang", "hong", "xam", "da", "kho", "nhay",
+    "cam", "nhe", "ben", "gon", "mini", "to", "nho", "dai", "ngan", "rong",
+    "form", "full", "box", "hot", "trend", "sale", "free", "ship", "xtra",
+}
+
+
+def _strip_accents_lower(text: str) -> str:
+    raw = (text or "").replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFKD", raw)
+    no_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(re.sub(r"[^a-z0-9\s]+", " ", no_marks.lower()).split())
+
+
+def _extract_locked_tokens(source_text: str) -> set[str]:
+    """Identify brand names, English words, proper nouns, or numeric/model codes that MUST be preserved."""
+    locked: set[str] = set()
+    raw_tokens = re.findall(r"[A-Za-z0-9À-ỹ]+", source_text or "")
+    for idx, tok in enumerate(raw_tokens):
+        norm = _strip_accents_lower(tok)
+        if not norm or len(norm) < 2:
+            continue
+        # 1. Contains digits -> model/volume/spec code (e.g. B5, SPF50, 236ml, S24, 65W)
+        if any(ch.isdigit() for ch in norm):
+            locked.add(norm)
+            continue
+        # 2. Pure ASCII token with no Vietnamese accents
+        is_pure_ascii = tok.isascii()
+        if is_pure_ascii:
+            # Explicit capitalized proper noun / brand (not just sentence-initial word) or non-Vietnamese spelling
+            has_non_vn_letters = any(ch in norm for ch in ("f", "j", "w", "z")) or bool(
+                re.search(r"(ck|ph|sh|th|wh|wr|kn|qu|ee|oo|ll|ss|tt|cc|pp|bb|dd|gg|rr|nn|mm|zz|ve$|le$|er$|or$|on$|us$|is$|ix$|ex$)", norm)
+            )
+            is_capitalized_brand = (idx > 0 and tok[0].isupper()) or (
+                any(ch.isupper() for ch in tok[1:])
+            )
+            if norm not in _COMMON_VN_NO_DIACRITIC_WORDS and (
+                has_non_vn_letters or is_capitalized_brand or len(norm) >= 5
+            ):
+                locked.add(norm)
+    return locked
+
+
 def _is_meaningless_fragment(main_kw: str, candidate: str) -> bool:
     """Reject candidate keywords that are merely chopped subsets/fragments of Vietnamese compound words."""
     main_tokens = [t for t in re.split(r"\s+", main_kw.strip().lower()) if t]
@@ -177,7 +229,17 @@ def _is_meaningless_fragment(main_kw: str, candidate: str) -> bool:
     return False
 
 
-def _clean_alternative_keywords(main_kw: str, alts: list[str], max_count: int = 2) -> list[str]:
+def _clean_alternative_keywords(
+    main_kw: str,
+    alts: list[str],
+    max_count: int = 2,
+    raw_source: str = "",
+) -> list[str]:
+    # If user entered a detailed product name (>= 5 words), allow at most 1 expanded variant
+    main_word_count = len([t for t in re.split(r"\s+", main_kw.strip()) if t])
+    effective_max = 1 if main_word_count >= 5 else max_count
+
+    locked_tokens = _extract_locked_tokens(raw_source or main_kw)
     cleaned: list[str] = []
     seen = {main_kw.strip().lower()}
     for kw in alts:
@@ -186,9 +248,18 @@ def _clean_alternative_keywords(main_kw: str, alts: list[str], max_count: int = 
             continue
         if _is_meaningless_fragment(main_kw, val):
             continue
+        # Post-check: every locked brand/model/English/numeric token from source MUST remain in expanded keyword
+        if locked_tokens:
+            cand_norm_tokens = set(_strip_accents_lower(val).split())
+            cand_norm_str = f" {_strip_accents_lower(val)} "
+            if not all(
+                (lt in cand_norm_tokens or f" {lt} " in cand_norm_str or lt in cand_norm_str)
+                for lt in locked_tokens
+            ):
+                continue
         seen.add(val.lower())
         cleaned.append(val)
-        if len(cleaned) >= max_count:
+        if len(cleaned) >= effective_max:
             break
     return cleaned
 
@@ -294,7 +365,10 @@ def extract_from_text(raw_text: str, expand: bool = True) -> KeywordExtractionRe
         )
         result = _parse_structured_response(response)
         result.alternative_keywords = _clean_alternative_keywords(
-            result.main_keyword, result.alternative_keywords, max_count=2
+            result.main_keyword,
+            result.alternative_keywords,
+            max_count=2,
+            raw_source=cleaned_input,
         )
         return result
     except Exception as exc:

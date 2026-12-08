@@ -34,7 +34,7 @@ CACHE_TTL_SECONDS = 20 * 60.0  # 20 minutes
 RATE_LIMIT_SECONDS = 4.0  # Minimum 4 seconds between non-cached live searches per IP/session
 _KEYWORD_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _EXTRACTION_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_SEARCH_RESULT_CACHE: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
+_SEARCH_RESULT_CACHE: dict[tuple[str, bool, bool], tuple[float, dict[str, Any]]] = {}
 _LAST_LIVE_SEARCH_AT: dict[str, float] = {}
 
 app = FastAPI(
@@ -71,7 +71,10 @@ class ExportExcelRequest(BaseModel):
     category_name: str = ""
     group_name: str = ""
     products: list[dict[str, Any]] = Field(default_factory=list)
-    top_n: int = 6
+    limit: int | None = None
+    top_n: int | None = None
+    sort_by: str = "commission_rate_desc"
+    export_mode: str = "both"
     sub_id: str = ""
 
 
@@ -117,8 +120,12 @@ def _check_live_search_rate_limit(request: Request, session_id: str) -> None:
     _LAST_LIVE_SEARCH_AT[rl_key] = now
 
 
-def _get_cached_search_result(keyword_norm: str, ai_expand: bool) -> dict[str, Any] | None:
-    key = (keyword_norm, bool(ai_expand))
+def _get_cached_search_result(
+    keyword_norm: str,
+    ai_expand: bool,
+    strict_match: bool = True,
+) -> dict[str, Any] | None:
+    key = (keyword_norm, bool(ai_expand), bool(strict_match))
     entry = _SEARCH_RESULT_CACHE.get(key)
     if not entry:
         return None
@@ -129,10 +136,15 @@ def _get_cached_search_result(keyword_norm: str, ai_expand: bool) -> dict[str, A
     return payload
 
 
-def _set_cached_search_result(keyword_norm: str, ai_expand: bool, payload: dict[str, Any]) -> None:
+def _set_cached_search_result(
+    keyword_norm: str,
+    ai_expand: bool,
+    strict_match: bool,
+    payload: dict[str, Any],
+) -> None:
     if not keyword_norm or not payload.get("products"):
         return
-    _SEARCH_RESULT_CACHE[(keyword_norm, bool(ai_expand))] = (
+    _SEARCH_RESULT_CACHE[(keyword_norm, bool(ai_expand), bool(strict_match))] = (
         time.monotonic() + CACHE_TTL_SECONDS,
         payload,
     )
@@ -260,6 +272,7 @@ async def search_high_commission(
     url: str | None = Form(None),
     product_name: str | None = Form(None),
     expand_keywords: bool = Form(True),
+    strict_match: bool = Form(True),
     force_refresh: bool = Form(False),
 ) -> dict[str, Any]:
     """Extract Shopee search keywords from image/URL/text and find highest-commission offers."""
@@ -288,7 +301,7 @@ async def search_high_commission(
         search_cache_norm = _normalize_cache_key(raw_ref)
         extract_cache_key = f"{'url' if cleaned_url else 'text'}|{'1' if expand_keywords else '0'}|{search_cache_norm}"
         if not force_refresh and search_cache_norm:
-            cached_full = _get_cached_search_result(search_cache_norm, expand_keywords)
+            cached_full = _get_cached_search_result(search_cache_norm, expand_keywords, strict_match)
             if cached_full is not None:
                 return {
                     **cached_full,
@@ -376,6 +389,7 @@ async def search_high_commission(
     products = shopee_client.merge_and_rank_products(
         cached_batches + fetched_batches,
         reference_keywords=used_keywords,
+        strict_match=strict_match,
     )
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
 
@@ -384,6 +398,7 @@ async def search_high_commission(
         "from_cache": bool(used_keywords) and cache_hits == len(used_keywords),
         "cache_hits": cache_hits,
         "elapsed_ms": elapsed_ms,
+        "strict_match": strict_match,
         "extracted_info": {
             "product_name": extracted.get("product_name", ""),
             "main_keyword": extracted.get("main_keyword", ""),
@@ -397,7 +412,7 @@ async def search_high_commission(
         "products": products,
     }
     if search_cache_norm and products:
-        _set_cached_search_result(search_cache_norm, expand_keywords, response_payload)
+        _set_cached_search_result(search_cache_norm, expand_keywords, strict_match, response_payload)
     return response_payload
 
 
@@ -432,12 +447,53 @@ async def create_short_link(payload: ShortLinkRequest, request: Request) -> dict
     }
 
 
+from openpyxl.utils import get_column_letter
+
+
+def _sort_products_for_excel(products: list[dict[str, Any]], sort_by: str) -> list[dict[str, Any]]:
+    mode = (sort_by or "commission_rate_desc").strip().lower()
+    if mode in ("current_order", "default"):
+        return list(products)
+
+    def _rate(item: dict[str, Any]) -> float:
+        return float(item.get("commissionRate") or item.get("commission_rate") or 0.0)
+
+    def _est(item: dict[str, Any]) -> float:
+        return float(
+            item.get("estimated_commission")
+            or item.get("commission")
+            or item.get("commission_amount")
+            or 0.0
+        )
+
+    def _price(item: dict[str, Any]) -> float:
+        return float(item.get("priceMin") or item.get("price") or 0.0)
+
+    def _sales(item: dict[str, Any]) -> int:
+        return int(item.get("sales") or 0)
+
+    if mode == "commission_rate_asc":
+        return sorted(products, key=lambda x: (_rate(x), _est(x), _sales(x)))
+    if mode == "estimated_commission_desc":
+        return sorted(products, key=lambda x: (_est(x), _rate(x), _sales(x)), reverse=True)
+    if mode == "price_asc":
+        return sorted(products, key=lambda x: (_price(x), -_rate(x)))
+    if mode == "price_desc":
+        return sorted(products, key=lambda x: (_price(x), _rate(x)), reverse=True)
+    if mode == "sales_desc":
+        return sorted(products, key=lambda x: (_sales(x), _rate(x)), reverse=True)
+    # Default: commission_rate_desc
+    return sorted(products, key=lambda x: (_rate(x), _est(x), _sales(x)), reverse=True)
+
+
 def _build_top6_excel_bytes(
     group_name: str,
     top_products: list[dict[str, Any]],
     shortlinks: list[str],
+    export_mode: str = "both",
+    sort_by: str = "commission_rate_desc",
 ) -> bytes:
-    """Create a 2-sheet openpyxl .xlsx workbook: Sheet 1 'Tong_Hop' (1-row summary) & Sheet 2 'Chi_Tiet'."""
+    """Create openpyxl .xlsx workbook: either 2 sheets ('Tong_Hop' + 'Chi_Tiet') or 'Chi_Tiet' only."""
     wb = Workbook()
 
     # Shared styles
@@ -449,53 +505,57 @@ def _build_top6_excel_bytes(
     thin_side = Side(border_style="thin", color="CBD5E1")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    # Sheet 1: Tong_Hop (1 single summary row: Group Name + Link 1..Link 6 sorted highest -> lowest commission)
-    ws1 = wb.active
-    ws1.title = "Tong_Hop"
-    summary_headers = [
-        "Tên sản phẩm",
-        "Link 1 (Cao nhất)",
-        "Link 2",
-        "Link 3",
-        "Link 4",
-        "Link 5",
-        "Link 6",
-    ]
-    ws1.append(summary_headers)
-    for col_idx in range(1, len(summary_headers) + 1):
-        cell = ws1.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = cell_border
-    ws1.row_dimensions[1].height = 28
+    mode = (export_mode or "both").strip().lower()
+    total_links = max(1, len(shortlinks))
 
-    clean_group = group_name.strip() or "Sản phẩm Shopee"
-    ws1.cell(row=2, column=1, value=clean_group)
-    name_cell = ws1.cell(row=2, column=1)
-    name_cell.font = bold_font
-    name_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-    name_cell.border = cell_border
+    if mode != "detail_only":
+        # Sheet 1: Tong_Hop (1 single summary row with N dynamic columns Link 1 .. Link N)
+        ws1 = wb.active
+        ws1.title = "Tong_Hop"
+        first_link_label = "Link 1 (Cao nhất)" if sort_by in ("commission_rate_desc", "estimated_commission_desc") else "Link 1"
+        summary_headers = ["Tên sản phẩm"] + [
+            first_link_label if idx == 1 else f"Link {idx}"
+            for idx in range(1, total_links + 1)
+        ]
+        ws1.append(summary_headers)
+        for col_idx in range(1, len(summary_headers) + 1):
+            cell = ws1.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = cell_border
+        ws1.row_dimensions[1].height = 28
 
-    for link_idx in range(6):
-        col_idx = link_idx + 2
-        url_val = shortlinks[link_idx] if link_idx < len(shortlinks) else ""
-        c = ws1.cell(row=2, column=col_idx, value=url_val)
-        c.border = cell_border
-        c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=False)
-        if url_val.startswith("http://") or url_val.startswith("https://"):
-            c.hyperlink = url_val
-            c.font = link_font
-        else:
-            c.font = regular_font
+        clean_group = group_name.strip() or "Sản phẩm Shopee"
+        ws1.cell(row=2, column=1, value=clean_group)
+        name_cell = ws1.cell(row=2, column=1)
+        name_cell.font = bold_font
+        name_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        name_cell.border = cell_border
 
-    ws1.row_dimensions[2].height = 26
-    ws1.column_dimensions["A"].width = 26
-    for col_letter in ("B", "C", "D", "E", "F", "G"):
-        ws1.column_dimensions[col_letter].width = 38
+        for link_idx in range(total_links):
+            col_idx = link_idx + 2
+            url_val = shortlinks[link_idx] if link_idx < len(shortlinks) else ""
+            c = ws1.cell(row=2, column=col_idx, value=url_val)
+            c.border = cell_border
+            c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=False)
+            if url_val.startswith("http://") or url_val.startswith("https://"):
+                c.hyperlink = url_val
+                c.font = link_font
+            else:
+                c.font = regular_font
 
-    # Sheet 2: Chi_Tiet (Top 6 detailed comparison table in exact same descending commission order)
-    ws2 = wb.create_sheet(title="Chi_Tiet")
+        ws1.row_dimensions[2].height = 26
+        ws1.column_dimensions["A"].width = 26
+        for col_idx in range(2, total_links + 2):
+            ws1.column_dimensions[get_column_letter(col_idx)].width = 38
+
+        ws2 = wb.create_sheet(title="Chi_Tiet")
+    else:
+        ws2 = wb.active
+        ws2.title = "Chi_Tiet"
+
+    # Sheet Chi_Tiet: detailed table for all N selected products
     detail_headers = [
         "Top",
         "Tên sản phẩm",
@@ -602,33 +662,25 @@ def _to_clean_shopee_product_url(item: dict[str, Any]) -> str:
 
 @app.post("/api/export-excel")
 async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> StreamingResponse:
-    """Sort products highest->lowest commission, resolve Top 6 short links (s.shopee.vn or clean product URL), and export .xlsx."""
+    """Sort & slice products per user options, resolve short links (s.shopee.vn or clean URL), and export .xlsx."""
     session_id = _get_session_id(request)
     if not payload.products:
         raise HTTPException(status_code=400, detail="Danh sách sản phẩm trống, không thể xuất Excel.")
 
     group_name = (payload.group_name or payload.category_name or "").strip() or "Sản phẩm Shopee"
-    top_n = max(1, min(int(payload.top_n or 6), 6))
+    sort_by = (payload.sort_by or "commission_rate_desc").strip()
+    export_mode = (payload.export_mode or "both").strip().lower()
 
-    # Always sort highest -> lowest commission_rate, then commission_amount, then sales
-    sorted_products = sorted(
-        payload.products,
-        key=lambda item: (
-            float(item.get("commissionRate") or item.get("commission_rate") or 0.0),
-            float(
-                item.get("estimated_commission")
-                or item.get("commission")
-                or item.get("commission_amount")
-                or 0.0
-            ),
-            int(item.get("sales") or 0),
-        ),
-        reverse=True,
-    )
-    top_products = sorted_products[:top_n]
+    sorted_products = _sort_products_for_excel(payload.products, sort_by)
+
+    raw_limit = payload.limit if payload.limit is not None else payload.top_n
+    if raw_limit is None or int(raw_limit) <= 0:
+        selected_products = sorted_products
+    else:
+        selected_products = sorted_products[: max(1, min(int(raw_limit), len(sorted_products)))]
 
     # Start with clean shortest product URLs as guaranteed fallback
-    clean_urls = [_to_clean_shopee_product_url(item) for item in top_products]
+    clean_urls = [_to_clean_shopee_product_url(item) for item in selected_products]
     resolved_links = list(clean_urls)
 
     session_info = shopee_client.get_session_status(session_id)
@@ -641,7 +693,7 @@ async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> St
     if can_shorten:
         urls_to_convert: list[str] = []
         convert_indices: list[int] = []
-        for idx, item in enumerate(top_products):
+        for idx, item in enumerate(selected_products):
             raw_link = str(item.get("offerLink") or "").strip()
             if _is_shopee_shortlink(raw_link):
                 resolved_links[idx] = raw_link
@@ -668,12 +720,14 @@ async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> St
 
     xlsx_bytes = _build_top6_excel_bytes(
         group_name=group_name,
-        top_products=top_products,
+        top_products=selected_products,
         shortlinks=resolved_links,
+        export_mode=export_mode,
+        sort_by=sort_by,
     )
 
-    safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", group_name)[:40].strip("_") or "top6_links"
-    filename = f"shopee_{safe_slug}_top{top_n}.xlsx"
+    safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", group_name)[:40].strip("_") or "shopee_links"
+    filename = f"shopee_{safe_slug}_top{len(selected_products)}.xlsx"
 
     return StreamingResponse(
         io.BytesIO(xlsx_bytes),

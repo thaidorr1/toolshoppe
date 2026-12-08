@@ -318,13 +318,63 @@ def _normalize_shop_type(shop_type: Any, item_card: dict[str, Any] | None = None
     return "Shop thường"
 
 
-def _strip_vn_accents(text: str) -> str:
-    """Normalize Vietnamese text into lowercase ASCII without diacritics."""
+def normalize_text(text: str) -> str:
+    """Normalize text: lowercase, strip Vietnamese diacritics, keep only letters, digits, and single spaces."""
     raw = (text or "").replace("đ", "d").replace("Đ", "D")
     decomposed = unicodedata.normalize("NFKD", raw)
     no_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     cleaned = re.sub(r"[^a-z0-9\s]+", " ", no_marks.lower())
     return " ".join(cleaned.split())
+
+
+def _strip_vn_accents(text: str) -> str:
+    """Alias for normalize_text."""
+    return normalize_text(text)
+
+
+CORE_FILLER_STOPWORDS = {
+    "cho", "cua", "va", "voi", "loai", "chinh", "hang", "gia", "re", "tot",
+    "cao", "cap", "moi", "dep", "sieu", "hot", "trend", "sale", "freeship",
+    "free", "ship", "xtra", "mall", "shop", "chuan", "xin", "nhat", "ban",
+    "full", "box", "fullbox", "combo", "set", "bo", "cai", "chiec", "doi",
+    "tu", "tai", "den", "la", "cac", "nhung", "duoc", "nhu", "khi",
+}
+
+
+def _extract_mandatory_core_tokens(keyword: str) -> list[str]:
+    """Extract mandatory core tokens (product type + brand + model) ignoring meaningless connector/filler words."""
+    norm = normalize_text(keyword)
+    if not norm:
+        return []
+    tokens = [t for t in norm.split() if len(t) >= 2 or t.isdigit()]
+    core = [t for t in tokens if t not in CORE_FILLER_STOPWORDS]
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    unique: list[str] = []
+    for tok in (core if core else tokens):
+        if tok not in seen:
+            seen.add(tok)
+            unique.append(tok)
+    return unique
+
+
+def _matches_all_core_tokens(product_name: str, core_tokens: list[str]) -> bool:
+    """Check whether normalized productName contains every mandatory core token."""
+    if not core_tokens:
+        return True
+    norm_title = normalize_text(product_name)
+    if not norm_title:
+        return False
+    title_tokens = set(norm_title.split())
+    compact_title = norm_title.replace(" ", "")
+    for tok in core_tokens:
+        if tok in title_tokens:
+            continue
+        # Allow substring match for brand/model codes (e.g. "cerave", "spf50", "236ml")
+        if len(tok) >= 3 and (tok in norm_title or tok in compact_title):
+            continue
+        return False
+    return True
 
 
 def _extract_specific_phrases(reference_keywords: list[str]) -> tuple[set[str], set[str]]:
@@ -993,8 +1043,8 @@ class ShopeeAffiliateClient:
         sub_id: str = "",
         session_id: str | None = None,
     ) -> list[str]:
-        """Convert up to 6 Shopee product URLs to real https://s.shopee.vn/... using caller's OWN Cookie."""
-        clean_urls = [str(u).strip() for u in urls if str(u).strip()][:6]
+        """Convert Shopee product URLs to real https://s.shopee.vn/... using caller's OWN Cookie (batched by 5)."""
+        clean_urls = [str(u).strip() for u in urls if str(u).strip()]
         if not clean_urls:
             return []
 
@@ -1392,8 +1442,9 @@ class ShopeeAffiliateClient:
         batches: list[list[dict[str, Any]]],
         reference_keywords: list[str] | None = None,
         max_items: int = 150,
+        strict_match: bool = True,
     ) -> list[dict[str, Any]]:
-        """Deduplicate by itemId while preserving Shopee's exact natural order (primary keyword first, up to 150 items)."""
+        """Deduplicate by itemId, classify Group 1 (exact core+brand match) vs Group 2 (partial), preserving Shopee order."""
         deduped: dict[str, dict[str, Any]] = {}
         for batch in batches:
             for item in batch:
@@ -1407,7 +1458,26 @@ class ShopeeAffiliateClient:
                     continue
                 deduped[item_id] = item
 
-        return list(deduped.values())[:max_items]
+        ordered_items = list(deduped.values())
+        primary_kw = reference_keywords[0] if reference_keywords else ""
+        core_tokens = _extract_mandatory_core_tokens(primary_kw)
+
+        if not core_tokens:
+            return ordered_items[:max_items]
+
+        group1_exact: list[dict[str, Any]] = []
+        group2_partial: list[dict[str, Any]] = []
+        for item in ordered_items:
+            name = str(item.get("productName", ""))
+            if _matches_all_core_tokens(name, core_tokens):
+                group1_exact.append(item)
+            else:
+                group2_partial.append(item)
+
+        if strict_match and len(group1_exact) >= 3:
+            return group1_exact[:max_items]
+
+        return (group1_exact + group2_partial)[:max_items]
 
     async def search_multi_keywords(
         self,

@@ -51,7 +51,10 @@ const state = {
   geminiConfigured: false,
   isSearching: false,
   isSavingCookies: false,
+  isExporting: false,
   hasSearched: false,
+  currentPage: 1,
+  pageSize: 24,
   lastSearchPayload: null,
   progressTimers: [],
 };
@@ -86,6 +89,7 @@ const els = {
   imagePreviewName: document.getElementById("image-preview-name"),
   btnRemoveImage: document.getElementById("btn-remove-image"),
   toggleExpandKeywords: document.getElementById("toggle-expand-keywords"),
+  toggleStrictMatch: document.getElementById("toggle-strict-match"),
   subIdInput: document.getElementById("subid-input"),
   loadingProgressSection: document.getElementById("loading-progress-section"),
   progressHeadline: document.getElementById("progress-headline"),
@@ -109,8 +113,15 @@ const els = {
   statMaxCommission: document.getElementById("stat-max-commission"),
   filterSortBar: document.getElementById("filter-sort-bar"),
   filterMinCommission: document.getElementById("filter-min-commission"),
+  filterCommMin: document.getElementById("filter-comm-min"),
+  filterCommMax: document.getElementById("filter-comm-max"),
+  filterPricePreset: document.getElementById("filter-price-preset"),
+  filterPriceMin: document.getElementById("filter-price-min"),
+  filterPriceMax: document.getElementById("filter-price-max"),
   filterMinSales: document.getElementById("filter-min-sales"),
   filterMallPreferred: document.getElementById("filter-mall-preferred"),
+  filterQuickSearch: document.getElementById("filter-quick-search"),
+  pageSizeSelect: document.getElementById("page-size-select"),
   sortBy: document.getElementById("sort-by"),
   resultsCountLabel: document.getElementById("results-count-label"),
   exportCategoryName: document.getElementById("export-category-name"),
@@ -124,6 +135,21 @@ const els = {
   btnRetrySearch: document.getElementById("btn-retry-search"),
   noMatchState: document.getElementById("no-match-state"),
   productsGrid: document.getElementById("products-grid"),
+  paginationBar: document.getElementById("pagination-bar"),
+  paginationInfo: document.getElementById("pagination-info"),
+  paginationControls: document.getElementById("pagination-controls"),
+  exportModal: document.getElementById("export-modal"),
+  btnCloseExportModal: document.getElementById("btn-close-export-modal"),
+  exportCountFiltered: document.getElementById("export-count-filtered"),
+  exportCountAll: document.getElementById("export-count-all"),
+  exportLimitInput: document.getElementById("export-limit-input"),
+  exportSortBy: document.getElementById("export-sort-by"),
+  exportModalGroupName: document.getElementById("export-modal-group-name"),
+  exportModalSubId: document.getElementById("export-modal-subid"),
+  btnConfirmExportExcel: document.getElementById("btn-confirm-export-excel"),
+  btnConfirmExportIcon: document.getElementById("btn-confirm-export-icon"),
+  btnConfirmExportSpinner: document.getElementById("btn-confirm-export-spinner"),
+  btnConfirmExportLabel: document.getElementById("btn-confirm-export-label"),
   toastContainer: document.getElementById("toast-container"),
 };
 
@@ -279,9 +305,9 @@ function clearSelectedImage() {
 
 function getExportExcelButtonLabel() {
   if (state.hasOwnCookie || state.useOpenApi || state.mockMode) {
-    return "Xuất Excel Top 6 (s.shopee.vn)";
+    return "Xuất Excel (s.shopee.vn)";
   }
-  return "Xuất Excel Top 6 (Link ngắn)";
+  return "Xuất Excel";
 }
 
 function updateExportExcelButtonLabel() {
@@ -523,31 +549,85 @@ function getShopTypeBadgeHtml(shopType) {
   return `<span class="px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-900/75 text-white backdrop-blur-xs">${escapeHtml(shopType || "Shop thường")}</span>`;
 }
 
+function normalizeTextVN(str) {
+  return String(str || "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function getFilteredAndSortedProducts() {
-  const minCommission = Number(els.filterMinCommission.value) || 0;
-  const minSales = Number(els.filterMinSales.value) || 0;
-  const mallOrPreferredOnly = els.filterMallPreferred.checked;
-  const sortMode = els.sortBy.value;
+  const commPreset = Number(els.filterMinCommission?.value) || 0;
+  const commMinRaw = els.filterCommMin && els.filterCommMin.value.trim() !== "" ? Number(els.filterCommMin.value) : null;
+  const commMaxRaw = els.filterCommMax && els.filterCommMax.value.trim() !== "" ? Number(els.filterCommMax.value) : null;
+  const effectiveCommMin = commMinRaw !== null && !Number.isNaN(commMinRaw) ? commMinRaw : commPreset;
+  const effectiveCommMax = commMaxRaw !== null && !Number.isNaN(commMaxRaw) ? commMaxRaw : null;
+
+  const priceMinRaw = els.filterPriceMin && els.filterPriceMin.value.trim() !== "" ? Number(els.filterPriceMin.value) : null;
+  const priceMaxRaw = els.filterPriceMax && els.filterPriceMax.value.trim() !== "" ? Number(els.filterPriceMax.value) : null;
+  let effectivePriceMin = priceMinRaw !== null && !Number.isNaN(priceMinRaw) ? priceMinRaw : null;
+  let effectivePriceMax = priceMaxRaw !== null && !Number.isNaN(priceMaxRaw) ? priceMaxRaw : null;
+
+  if (effectivePriceMin === null && effectivePriceMax === null && els.filterPricePreset && els.filterPricePreset.value !== "all") {
+    const [pMinStr, pMaxStr] = els.filterPricePreset.value.split("-");
+    if (pMinStr) effectivePriceMin = Number(pMinStr);
+    if (pMaxStr) effectivePriceMax = Number(pMaxStr);
+  }
+
+  const minSales = Number(els.filterMinSales?.value) || 0;
+  const mallOrPreferredOnly = Boolean(els.filterMallPreferred?.checked);
+  const quickQuery = normalizeTextVN(els.filterQuickSearch ? els.filterQuickSearch.value : "");
+  const quickTokens = quickQuery ? quickQuery.split(" ").filter(Boolean) : [];
+  const sortMode = els.sortBy ? els.sortBy.value : "default";
 
   const filtered = state.allProducts.filter((item) => {
-    if ((Number(item.commissionRate) || 0) < minCommission) return false;
-    if ((Number(item.sales) || 0) < minSales) return false;
+    const rate = Number(item.commissionRate) || 0;
+    const price = Number(item.priceMin) || 0;
+    const sales = Number(item.sales) || 0;
+
+    if (rate < effectiveCommMin) return false;
+    if (effectiveCommMax !== null && rate > effectiveCommMax) return false;
+    if (effectivePriceMin !== null && price < effectivePriceMin) return false;
+    if (effectivePriceMax !== null && price > effectivePriceMax) return false;
+    if (sales < minSales) return false;
+
     if (mallOrPreferredOnly) {
       const st = String(item.shopType || "").toLowerCase();
       if (!st.includes("mall") && !st.includes("yêu thích")) return false;
     }
+
+    if (quickTokens.length > 0) {
+      const hay = normalizeTextVN(`${item.productName || ""} ${item.shopName || ""}`);
+      if (!quickTokens.every((tok) => hay.includes(tok))) return false;
+    }
+
     return true;
   });
 
   if (sortMode !== "default") {
     filtered.sort((a, b) => {
       switch (sortMode) {
+        case "commission_rate_asc":
+          return (
+            (a.commissionRate || 0) - (b.commissionRate || 0) ||
+            (a.estimated_commission || 0) - (b.estimated_commission || 0)
+          );
         case "estimated_commission_desc":
-          return (b.estimated_commission || 0) - (a.estimated_commission || 0);
-        case "sales_desc":
-          return (b.sales || 0) - (a.sales || 0);
+          return (
+            (b.estimated_commission || 0) - (a.estimated_commission || 0) ||
+            (b.commissionRate || 0) - (a.commissionRate || 0)
+          );
         case "price_asc":
           return (a.priceMin || 0) - (b.priceMin || 0);
+        case "price_desc":
+          return (b.priceMin || 0) - (a.priceMin || 0);
+        case "sales_desc":
+          return (b.sales || 0) - (a.sales || 0);
         case "commission_rate_desc":
         default:
           return (
@@ -559,6 +639,68 @@ function getFilteredAndSortedProducts() {
   }
 
   return filtered;
+}
+
+function buildPaginationPages(currentPage, totalPages) {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages = [1];
+  const start = Math.max(2, currentPage - 1);
+  const end = Math.min(totalPages - 1, currentPage + 1);
+  if (start > 2) pages.push("...");
+  for (let p = start; p <= end; p++) pages.push(p);
+  if (end < totalPages - 1) pages.push("...");
+  pages.push(totalPages);
+  return pages;
+}
+
+function renderPagination(totalItems, totalPages, startIdx, endIdx) {
+  if (!els.paginationBar || !els.paginationControls || !els.paginationInfo) return;
+  if (totalItems === 0 || totalPages <= 1) {
+    if (totalItems > 0) {
+      els.paginationInfo.textContent = `Trang 1 / 1 (Sản phẩm 1–${totalItems} trong tổng ${totalItems})`;
+      els.paginationControls.innerHTML = "";
+      els.paginationBar.classList.remove("hidden");
+    } else {
+      els.paginationBar.classList.add("hidden");
+    }
+    return;
+  }
+
+  els.paginationInfo.textContent = `Trang ${state.currentPage} / ${totalPages} (Sản phẩm ${startIdx + 1}–${endIdx} trong tổng ${totalItems})`;
+
+  const btnBase =
+    "px-3 py-1.5 rounded-lg text-xs font-semibold border transition disabled:opacity-40 disabled:cursor-not-allowed";
+  const parts = [];
+  parts.push(
+    `<button type="button" class="pagination-btn ${btnBase} bg-white hover:bg-slate-50 text-slate-700 border-slate-200" data-page="${
+      state.currentPage - 1
+    }" ${state.currentPage <= 1 ? "disabled" : ""}>← Trước</button>`
+  );
+
+  for (const item of buildPaginationPages(state.currentPage, totalPages)) {
+    if (item === "...") {
+      parts.push(`<span class="px-2 text-xs text-slate-400 select-none">...</span>`);
+    } else if (item === state.currentPage) {
+      parts.push(
+        `<button type="button" class="pagination-btn ${btnBase} bg-shopee-500 text-white border-shopee-500 shadow-2xs" data-page="${item}">${item}</button>`
+      );
+    } else {
+      parts.push(
+        `<button type="button" class="pagination-btn ${btnBase} bg-white hover:bg-orange-50 hover:text-shopee-600 text-slate-700 border-slate-200" data-page="${item}">${item}</button>`
+      );
+    }
+  }
+
+  parts.push(
+    `<button type="button" class="pagination-btn ${btnBase} bg-white hover:bg-slate-50 text-slate-700 border-slate-200" data-page="${
+      state.currentPage + 1
+    }" ${state.currentPage >= totalPages ? "disabled" : ""}>Sau →</button>`
+  );
+
+  els.paginationControls.innerHTML = parts.join("");
+  els.paginationBar.classList.remove("hidden");
 }
 
 function updateStatsBar(products) {
@@ -585,6 +727,7 @@ function updateStatsBar(products) {
 function renderProducts() {
   if (!state.allProducts.length) {
     els.productsGrid.classList.add("hidden");
+    if (els.paginationBar) els.paginationBar.classList.add("hidden");
     els.noMatchState.classList.add("hidden");
     els.filterSortBar.classList.add("hidden");
     els.statsBar.classList.add("hidden");
@@ -614,6 +757,7 @@ function renderProducts() {
 
   if (!visibleProducts.length) {
     els.productsGrid.classList.add("hidden");
+    if (els.paginationBar) els.paginationBar.classList.add("hidden");
     els.noMatchState.classList.remove("hidden");
     refreshIcons();
     return;
@@ -622,7 +766,17 @@ function renderProducts() {
   els.noMatchState.classList.add("hidden");
   els.productsGrid.classList.remove("hidden");
 
-  els.productsGrid.innerHTML = visibleProducts
+  const pageSizeVal = els.pageSizeSelect ? els.pageSizeSelect.value : "24";
+  const perPage = pageSizeVal === "all" ? visibleProducts.length : Math.max(1, Number(pageSizeVal) || 24);
+  const totalPages = Math.max(1, Math.ceil(visibleProducts.length / perPage));
+  if (state.currentPage > totalPages) state.currentPage = totalPages;
+  if (state.currentPage < 1) state.currentPage = 1;
+
+  const startIdx = (state.currentPage - 1) * perPage;
+  const endIdx = Math.min(visibleProducts.length, startIdx + perPage);
+  const pageProducts = visibleProducts.slice(startIdx, endIdx);
+
+  els.productsGrid.innerHTML = pageProducts
     .map((item) => {
       const priceText =
         item.priceMax && item.priceMax > item.priceMin
@@ -751,30 +905,104 @@ function renderProducts() {
     })
     .join("");
 
+  renderPagination(visibleProducts.length, totalPages, startIdx, endIdx);
   refreshIcons();
 }
 
-async function exportTop6ToExcel() {
-  const rows = state.visibleProducts.length ? state.visibleProducts : state.allProducts;
-  if (!rows.length) {
+function updateExportPresetHighlight(limitVal) {
+  document.querySelectorAll(".export-limit-preset").forEach((btn) => {
+    const isMatch = String(btn.dataset.limit) === String(limitVal);
+    btn.className = isMatch
+      ? "export-limit-preset px-2.5 py-1.5 rounded-lg border border-emerald-500 bg-emerald-50 text-emerald-700 font-semibold transition"
+      : "export-limit-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition";
+  });
+}
+
+function openExportModal() {
+  if (!state.allProducts.length) {
     showToast("Chưa có dữ liệu sản phẩm để xuất Excel.", "error");
     return;
   }
 
-  const groupName =
+  if (els.exportCountFiltered) els.exportCountFiltered.textContent = String(state.visibleProducts.length);
+  if (els.exportCountAll) els.exportCountAll.textContent = String(state.allProducts.length);
+
+  // If filtered list is empty, default source radio to 'all'
+  const filteredRadio = document.querySelector('input[name="export-source"][value="filtered"]');
+  const allRadio = document.querySelector('input[name="export-source"][value="all"]');
+  if (state.visibleProducts.length === 0 && allRadio) {
+    allRadio.checked = true;
+  } else if (filteredRadio) {
+    filteredRadio.checked = true;
+  }
+
+  const defaultGroup =
     (els.exportCategoryName && els.exportCategoryName.value.trim()) ||
     els.extractedProductName.textContent.trim() ||
     els.searchInput.value.trim() ||
     "Sản phẩm Shopee";
-  const subId = els.subIdInput.value.trim();
+  if (els.exportModalGroupName) els.exportModalGroupName.value = defaultGroup;
+  if (els.exportModalSubId) els.exportModalSubId.value = els.subIdInput ? els.subIdInput.value.trim() : "";
+
+  updateExportPresetHighlight(els.exportLimitInput ? els.exportLimitInput.value : "6");
+
+  if (els.exportModal) {
+    els.exportModal.classList.remove("hidden");
+    refreshIcons();
+  }
+}
+
+function closeExportModal() {
+  if (els.exportModal) {
+    els.exportModal.classList.add("hidden");
+  }
+}
+
+async function confirmExportExcel() {
+  if (state.isExporting) return;
+
+  const sourceChoice =
+    document.querySelector('input[name="export-source"]:checked')?.value || "filtered";
+  const rows =
+    sourceChoice === "all"
+      ? state.allProducts
+      : state.visibleProducts.length
+      ? state.visibleProducts
+      : state.allProducts;
+
+  if (!rows.length) {
+    showToast("Danh sách sản phẩm trống, không thể xuất Excel.", "error");
+    return;
+  }
+
+  const rawLimit = els.exportLimitInput ? Number(els.exportLimitInput.value) : 6;
+  const limitVal = Number.isNaN(rawLimit) || rawLimit < 0 ? 0 : Math.floor(rawLimit);
+  const sortByVal = els.exportSortBy ? els.exportSortBy.value : "commission_rate_desc";
+  const exportModeVal =
+    document.querySelector('input[name="export-mode"]:checked')?.value || "both";
+
+  const groupName =
+    (els.exportModalGroupName && els.exportModalGroupName.value.trim()) ||
+    (els.exportCategoryName && els.exportCategoryName.value.trim()) ||
+    els.extractedProductName.textContent.trim() ||
+    els.searchInput.value.trim() ||
+    "Sản phẩm Shopee";
+  const subId = (els.exportModalSubId ? els.exportModalSubId.value : els.subIdInput.value).trim();
   const hasShortlinkMode = state.hasOwnCookie || state.useOpenApi || state.mockMode;
 
-  els.btnExportExcel.disabled = true;
-  els.btnExportExcelIcon.classList.add("hidden");
-  els.btnExportExcelSpinner.classList.remove("hidden");
-  els.btnExportExcelLabel.textContent = hasShortlinkMode
-    ? "Đang lấy link s.shopee.vn & tạo Excel..."
-    : "Đang xuất Excel Top 6...";
+  // Sync edits back to main inputs
+  if (els.exportCategoryName) els.exportCategoryName.value = groupName;
+  if (els.subIdInput) els.subIdInput.value = subId;
+
+  state.isExporting = true;
+  if (els.btnConfirmExportExcel) els.btnConfirmExportExcel.disabled = true;
+  if (els.btnConfirmExportIcon) els.btnConfirmExportIcon.classList.add("hidden");
+  if (els.btnConfirmExportSpinner) els.btnConfirmExportSpinner.classList.remove("hidden");
+  if (els.btnConfirmExportLabel) {
+    els.btnConfirmExportLabel.textContent = hasShortlinkMode
+      ? "Đang lấy link s.shopee.vn & tạo Excel..."
+      : "Đang tạo file Excel...";
+  }
 
   try {
     const res = await apiFetch("/api/export-excel", {
@@ -784,7 +1012,9 @@ async function exportTop6ToExcel() {
         group_name: groupName,
         category_name: groupName,
         products: rows,
-        top_n: 6,
+        limit: limitVal,
+        sort_by: sortByVal,
+        export_mode: exportModeVal,
         sub_id: subId,
       }),
     });
@@ -797,7 +1027,7 @@ async function exportTop6ToExcel() {
     const blob = await res.blob();
     const disposition = res.headers.get("content-disposition") || "";
     const match = disposition.match(/filename="?([^"]+)"?/i);
-    const filename = match ? match[1] : `shopee-top6-links.xlsx`;
+    const filename = match ? match[1] : `shopee_export.xlsx`;
 
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -808,23 +1038,26 @@ async function exportTop6ToExcel() {
     link.remove();
     URL.revokeObjectURL(url);
 
+    closeExportModal();
+    const exportedCount = limitVal > 0 ? Math.min(limitVal, rows.length) : rows.length;
     if (hasShortlinkMode) {
-      showToast(`Đã tải xuống file ${filename} (Top 6 link s.shopee.vn)!`);
+      showToast(`Đã tải xuống ${filename} (${exportedCount} sản phẩm — link s.shopee.vn)!`);
     } else {
       showToast(
-        "Đã xuất Excel Top 6 (hoa hồng cao → thấp). Nạp Cookie riêng nếu muốn tự đổi sang link s.shopee.vn.",
+        `Đã xuất Excel ${exportedCount} sản phẩm (${filename}). Nạp Cookie riêng nếu muốn tự đổi sang link s.shopee.vn.`,
         "success",
         5500
       );
     }
   } catch (err) {
-    showError(err.message || "Không thể xuất file Excel Top 6 Link.");
+    showError(err.message || "Không thể xuất file Excel.");
     showToast(err.message || "Xuất Excel thất bại.", "error");
   } finally {
-    els.btnExportExcel.disabled = false;
-    els.btnExportExcelIcon.classList.remove("hidden");
-    els.btnExportExcelSpinner.classList.add("hidden");
-    els.btnExportExcelLabel.textContent = getExportExcelButtonLabel();
+    state.isExporting = false;
+    if (els.btnConfirmExportExcel) els.btnConfirmExportExcel.disabled = false;
+    if (els.btnConfirmExportIcon) els.btnConfirmExportIcon.classList.remove("hidden");
+    if (els.btnConfirmExportSpinner) els.btnConfirmExportSpinner.classList.add("hidden");
+    if (els.btnConfirmExportLabel) els.btnConfirmExportLabel.textContent = "Tải xuống Excel (.xlsx)";
   }
 }
 
@@ -959,6 +1192,7 @@ async function executeSearch({ forceRefresh = false } = {}) {
 
   const formData = new FormData();
   formData.append("expand_keywords", els.toggleExpandKeywords.checked ? "true" : "false");
+  formData.append("strict_match", !els.toggleStrictMatch || els.toggleStrictMatch.checked ? "true" : "false");
   formData.append("force_refresh", forceRefresh ? "true" : "false");
 
   if (hasImage) {
@@ -989,6 +1223,7 @@ async function executeSearch({ forceRefresh = false } = {}) {
 
     setProgressStep(3, 100, "Hoàn tất xếp hạng hoa hồng!");
     state.hasSearched = true;
+    state.currentPage = 1;
     state.allProducts = Array.isArray(data.products) ? data.products : [];
     renderExtractedKeywords(data.extracted_info, {
       from_cache: data.from_cache,
@@ -1045,7 +1280,30 @@ function bindEvents() {
   }
 
   if (els.btnExportExcel) {
-    els.btnExportExcel.addEventListener("click", exportTop6ToExcel);
+    els.btnExportExcel.addEventListener("click", openExportModal);
+  }
+  if (els.btnCloseExportModal) {
+    els.btnCloseExportModal.addEventListener("click", closeExportModal);
+  }
+  if (els.exportModal) {
+    els.exportModal.addEventListener("click", (e) => {
+      if (e.target === els.exportModal) closeExportModal();
+    });
+  }
+  if (els.btnConfirmExportExcel) {
+    els.btnConfirmExportExcel.addEventListener("click", confirmExportExcel);
+  }
+  document.querySelectorAll(".export-limit-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.limit ?? "6";
+      if (els.exportLimitInput) els.exportLimitInput.value = val;
+      updateExportPresetHighlight(val);
+    });
+  });
+  if (els.exportLimitInput) {
+    els.exportLimitInput.addEventListener("input", () => {
+      updateExportPresetHighlight(els.exportLimitInput.value);
+    });
   }
 
   els.btnPickImage.addEventListener("click", () => {
@@ -1101,21 +1359,72 @@ function bindEvents() {
     }
   });
 
-  // Instant client-side filter & sort
+  // Instant client-side filter, sort & pagination reset
+  const onFilterChanged = () => {
+    state.currentPage = 1;
+    renderProducts();
+  };
+
+  if (els.filterMinCommission) {
+    els.filterMinCommission.addEventListener("change", () => {
+      if (els.filterCommMin) els.filterCommMin.value = "";
+      onFilterChanged();
+    });
+  }
+  if (els.filterPricePreset) {
+    els.filterPricePreset.addEventListener("change", () => {
+      if (els.filterPriceMin) els.filterPriceMin.value = "";
+      if (els.filterPriceMax) els.filterPriceMax.value = "";
+      onFilterChanged();
+    });
+  }
+
   [
-    els.filterMinCommission,
     els.filterMinSales,
     els.filterMallPreferred,
     els.sortBy,
+    els.pageSizeSelect,
   ].forEach((control) => {
-    control.addEventListener("change", renderProducts);
+    if (control) control.addEventListener("change", onFilterChanged);
   });
 
+  [
+    els.filterCommMin,
+    els.filterCommMax,
+    els.filterPriceMin,
+    els.filterPriceMax,
+    els.filterQuickSearch,
+  ].forEach((inputEl) => {
+    if (inputEl) inputEl.addEventListener("input", onFilterChanged);
+  });
+
+  if (els.paginationControls) {
+    els.paginationControls.addEventListener("click", (e) => {
+      const btn = e.target.closest(".pagination-btn");
+      if (!btn || btn.disabled) return;
+      const targetPage = Number(btn.dataset.page);
+      if (!Number.isNaN(targetPage) && targetPage >= 1 && targetPage !== state.currentPage) {
+        state.currentPage = targetPage;
+        renderProducts();
+        if (els.filterSortBar) {
+          els.filterSortBar.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    });
+  }
+
   els.btnResetFilters.addEventListener("click", () => {
-    els.filterMinCommission.value = "0";
-    els.filterMinSales.value = "0";
-    els.filterMallPreferred.checked = false;
-    els.sortBy.value = "default";
+    if (els.filterMinCommission) els.filterMinCommission.value = "0";
+    if (els.filterCommMin) els.filterCommMin.value = "";
+    if (els.filterCommMax) els.filterCommMax.value = "";
+    if (els.filterPricePreset) els.filterPricePreset.value = "all";
+    if (els.filterPriceMin) els.filterPriceMin.value = "";
+    if (els.filterPriceMax) els.filterPriceMax.value = "";
+    if (els.filterMinSales) els.filterMinSales.value = "0";
+    if (els.filterMallPreferred) els.filterMallPreferred.checked = false;
+    if (els.filterQuickSearch) els.filterQuickSearch.value = "";
+    if (els.sortBy) els.sortBy.value = "default";
+    state.currentPage = 1;
     renderProducts();
   });
 

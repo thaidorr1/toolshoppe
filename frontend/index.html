@@ -172,23 +172,39 @@
             </div>
           </div>
 
-          <!-- Compact Bottom Row inside Hero Bar: AI Expand + SubID + Tip -->
-          <div class="mt-3.5 pt-3 border-t border-slate-200/70 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <label class="inline-flex items-center gap-2.5 cursor-pointer select-none">
-              <div class="relative shrink-0">
-                <input
-                  id="toggle-expand-keywords"
-                  type="checkbox"
-                  checked
-                  class="sr-only peer"
-                />
-                <div class="w-10 h-5 bg-slate-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-shopee-500/30 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-shopee-500"></div>
-              </div>
-              <div class="text-xs">
-                <span class="font-semibold text-slate-800">AI mở rộng 3 từ khóa tương tự</span>
-                <span class="hidden sm:inline text-slate-500"> — Quét song song 3 tab để gom 20–40 sản phẩm</span>
-              </div>
-            </label>
+          <!-- Compact Bottom Row inside Hero Bar: AI Expand + Strict Match + SubID -->
+          <div class="mt-3.5 pt-3 border-t border-slate-200/70 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-2.5">
+              <label class="inline-flex items-center gap-2.5 cursor-pointer select-none">
+                <div class="relative shrink-0">
+                  <input
+                    id="toggle-expand-keywords"
+                    type="checkbox"
+                    checked
+                    class="sr-only peer"
+                  />
+                  <div class="w-10 h-5 bg-slate-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-shopee-500/30 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-shopee-500"></div>
+                </div>
+                <div class="text-xs">
+                  <span class="font-semibold text-slate-800">AI mở rộng 3 từ khóa tương tự</span>
+                </div>
+              </label>
+
+              <label class="inline-flex items-center gap-2.5 cursor-pointer select-none" title="Ưu tiên và giữ các sản phẩm khớp đầy đủ hãng + từ khóa lõi">
+                <div class="relative shrink-0">
+                  <input
+                    id="toggle-strict-match"
+                    type="checkbox"
+                    checked
+                    class="sr-only peer"
+                  />
+                  <div class="w-10 h-5 bg-slate-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-shopee-500/30 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-600"></div>
+                </div>
+                <div class="text-xs">
+                  <span class="font-semibold text-slate-800">Khớp chính xác hãng &amp; tên SP</span>
+                </div>
+              </label>
+            </div>
 
             <div class="flex flex-wrap items-center gap-3">
               <div class="flex items-center gap-2 flex-1 sm:flex-none sm:w-64">
@@ -203,7 +219,7 @@
                   class="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500 transition"
                 />
               </div>
-              <span class="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-500">
+              <span class="hidden 2xl:inline-flex items-center gap-1 text-[11px] text-slate-500">
                 <kbd class="px-1.5 py-0.5 bg-white border border-slate-200 rounded font-mono text-[10px]">Ctrl+V</kbd>
                 để dán ảnh nhanh
               </span>
@@ -373,42 +389,10 @@
     <!-- Filter, Sort & Export Bar -->
     <section
       id="filter-sort-bar"
-      class="hidden bg-white rounded-2xl shadow-sm border border-slate-200 px-5 py-4 space-y-3"
+      class="hidden bg-white rounded-2xl shadow-sm border border-slate-200 p-4 sm:px-5 sm:py-4 space-y-3.5"
     >
+      <!-- Row 1: Sort + Commission Range + Price Range + Min Sales -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-        <!-- Min Commission -->
-        <div>
-          <label for="filter-min-commission" class="block text-xs font-medium text-slate-600 mb-1">
-            % Hoa hồng tối thiểu
-          </label>
-          <select
-            id="filter-min-commission"
-            class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
-          >
-            <option value="0">Tất cả mức hoa hồng</option>
-            <option value="10">Từ 10% trở lên</option>
-            <option value="15">Từ 15% trở lên</option>
-            <option value="20">Từ 20% trở lên</option>
-            <option value="30">Từ 30% trở lên</option>
-          </select>
-        </div>
-
-        <!-- Min Sales -->
-        <div>
-          <label for="filter-min-sales" class="block text-xs font-medium text-slate-600 mb-1">
-            Lượt bán tối thiểu
-          </label>
-          <select
-            id="filter-min-sales"
-            class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
-          >
-            <option value="0">Tất cả lượt bán</option>
-            <option value="100">Từ 100+ đã bán</option>
-            <option value="1000">Từ 1.000+ đã bán</option>
-            <option value="5000">Từ 5.000+ đã bán</option>
-          </select>
-        </div>
-
         <!-- Sort By -->
         <div>
           <label for="sort-by" class="block text-xs font-medium text-slate-600 mb-1">
@@ -416,32 +400,154 @@
           </label>
           <select
             id="sort-by"
-            class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+            class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
           >
-            <option value="default" selected>Mặc định (Liên quan nhất)</option>
-            <option value="commission_rate_desc">% Hoa hồng cao nhất</option>
-            <option value="estimated_commission_desc">Tiền hoa hồng nhận được cao nhất (VNĐ)</option>
-            <option value="sales_desc">Lượt bán nhiều nhất</option>
-            <option value="price_asc">Giá thấp đến cao</option>
+            <option value="default" selected>Mặc định (Liên quan nhất của Shopee)</option>
+            <option value="commission_rate_desc">% Hoa hồng: Cao → Thấp</option>
+            <option value="commission_rate_asc">% Hoa hồng: Thấp → Cao</option>
+            <option value="estimated_commission_desc">Tiền hoa hồng / đơn: Cao → Thấp</option>
+            <option value="price_asc">Giá bán: Thấp → Cao</option>
+            <option value="price_desc">Giá bán: Cao → Thấp</option>
+            <option value="sales_desc">Lượt bán: Cao → Thấp</option>
           </select>
         </div>
 
-        <!-- Mall / Preferred Checkbox -->
-        <div class="flex items-center h-[38px]">
-          <label class="inline-flex items-center gap-2 cursor-pointer select-none text-sm text-slate-700 font-medium">
-            <input
-              id="filter-mall-preferred"
-              type="checkbox"
-              class="w-4 h-4 rounded border-slate-300 text-shopee-500 focus:ring-shopee-500 accent-shopee-500"
-            />
-            <span>Chỉ hiện Shop Mall / Yêu thích</span>
+        <!-- Commission Range -->
+        <div>
+          <label for="filter-min-commission" class="block text-xs font-medium text-slate-600 mb-1">
+            Khoảng % Hoa hồng
           </label>
+          <div class="space-y-1.5">
+            <select
+              id="filter-min-commission"
+              class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+            >
+              <option value="0">Tất cả mức hoa hồng</option>
+              <option value="5">Từ 5% trở lên</option>
+              <option value="10">Từ 10% trở lên</option>
+              <option value="15">Từ 15% trở lên</option>
+              <option value="20">Từ 20% trở lên</option>
+            </select>
+            <div class="grid grid-cols-2 gap-1.5">
+              <input
+                id="filter-comm-min"
+                type="number"
+                min="0"
+                max="100"
+                step="0.5"
+                placeholder="Từ %"
+                class="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+              />
+              <input
+                id="filter-comm-max"
+                type="number"
+                min="0"
+                max="100"
+                step="0.5"
+                placeholder="Đến %"
+                class="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+              />
+            </div>
+          </div>
+        </div>
+
+        <!-- Price Range (VND) -->
+        <div>
+          <label for="filter-price-preset" class="block text-xs font-medium text-slate-600 mb-1">
+            Khoảng Giá bán (VNĐ)
+          </label>
+          <div class="space-y-1.5">
+            <select
+              id="filter-price-preset"
+              class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+            >
+              <option value="all">Tất cả mức giá</option>
+              <option value="0-100000">Dưới 100k</option>
+              <option value="100000-300000">100k – 300k</option>
+              <option value="300000-500000">300k – 500k</option>
+              <option value="500000-">Trên 500k</option>
+            </select>
+            <div class="grid grid-cols-2 gap-1.5">
+              <input
+                id="filter-price-min"
+                type="number"
+                min="0"
+                step="10000"
+                placeholder="Giá từ"
+                class="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+              />
+              <input
+                id="filter-price-max"
+                type="number"
+                min="0"
+                step="10000"
+                placeholder="Giá đến"
+                class="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+              />
+            </div>
+          </div>
+        </div>
+
+        <!-- Min Sales + Page Size -->
+        <div class="space-y-2">
+          <div>
+            <label for="filter-min-sales" class="block text-xs font-medium text-slate-600 mb-1">
+              Lượt bán tối thiểu
+            </label>
+            <select
+              id="filter-min-sales"
+              class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+            >
+              <option value="0">Tất cả lượt bán</option>
+              <option value="10">Từ 10+ đã bán</option>
+              <option value="50">Từ 50+ đã bán</option>
+              <option value="100">Từ 100+ đã bán</option>
+              <option value="500">Từ 500+ đã bán</option>
+              <option value="1000">Từ 1.000+ đã bán</option>
+            </select>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <label for="page-size-select" class="text-[11px] font-medium text-slate-500 whitespace-nowrap">
+              Hiển thị / trang:
+            </label>
+            <select
+              id="page-size-select"
+              class="px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+            >
+              <option value="12">12</option>
+              <option value="24" selected>24</option>
+              <option value="48">48</option>
+              <option value="all">Tất cả</option>
+            </select>
+          </div>
         </div>
       </div>
 
+      <!-- Row 2: Quick Search + Mall/Preferred Checkbox -->
+      <div class="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div class="relative flex-1 max-w-md">
+          <i data-lucide="filter" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+          <input
+            id="filter-quick-search"
+            type="text"
+            placeholder="Lọc nhanh trong kết quả (tên shop, dung tích, từ khóa phụ...)"
+            class="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-shopee-500/25 focus:border-shopee-500"
+          />
+        </div>
+        <label class="inline-flex items-center gap-2 cursor-pointer select-none text-xs sm:text-sm text-slate-700 font-medium">
+          <input
+            id="filter-mall-preferred"
+            type="checkbox"
+            class="w-4 h-4 rounded border-slate-300 text-shopee-500 focus:ring-shopee-500 accent-shopee-500"
+          />
+          <span>Chỉ hiện Shop Mall / Yêu thích</span>
+        </label>
+      </div>
+
+      <!-- Row 3: Count + Reset + Group Name + Export Button -->
       <div class="pt-3 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs text-slate-500">
-        <div class="flex items-center gap-3">
-          <span id="results-count-label" class="font-medium text-slate-600">Đang hiển thị 0 sản phẩm</span>
+        <div class="flex flex-wrap items-center gap-3">
+          <span id="results-count-label" class="font-semibold text-slate-700">Đang hiển thị 0 / 0 sản phẩm</span>
           <button
             type="button"
             id="btn-reset-filters"
@@ -451,14 +557,14 @@
           </button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <div class="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
+          <div class="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5">
             <label for="export-category-name" class="text-[11px] font-medium text-slate-500 whitespace-nowrap">
               Tên nhóm (Cột A):
             </label>
             <input
               id="export-category-name"
               type="text"
-              placeholder="VD: Dầu gội đầu"
+              placeholder="VD: Sữa rửa mặt Cerave"
               class="w-36 sm:w-44 bg-transparent text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-none"
             />
           </div>
@@ -472,7 +578,7 @@
               id="btn-export-excel-spinner"
               class="hidden w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin"
             ></span>
-            <span id="btn-export-excel-label">Xuất Excel Top 6 Link (s.shopee.vn)</span>
+            <span id="btn-export-excel-label">Xuất Excel</span>
           </button>
         </div>
       </div>
@@ -539,7 +645,160 @@
       id="products-grid"
       class="hidden grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5"
     ></section>
+
+    <!-- Pagination Bar -->
+    <nav
+      id="pagination-bar"
+      aria-label="Phân trang danh sách sản phẩm"
+      class="hidden bg-white rounded-2xl border border-slate-200 shadow-2xs px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-3"
+    >
+      <span id="pagination-info" class="text-xs font-medium text-slate-600 text-center sm:text-left">
+        Trang 1 / 1
+      </span>
+      <div id="pagination-controls" class="flex flex-wrap items-center justify-center gap-1.5"></div>
+    </nav>
   </main>
+
+  <!-- Export Excel Configuration Modal -->
+  <div
+    id="export-modal"
+    class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4 overflow-y-auto"
+  >
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden my-auto">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+            <i data-lucide="file-spreadsheet" class="w-4 h-4"></i>
+          </div>
+          <div>
+            <h3 class="text-sm font-bold text-slate-900">Tùy chọn Xuất file Excel (.xlsx)</h3>
+            <p class="text-[11px] text-slate-500">Chọn nguồn dữ liệu, số lượng và cách sắp xếp trước khi tải xuống</p>
+          </div>
+        </div>
+        <button
+          type="button"
+          id="btn-close-export-modal"
+          class="text-slate-400 hover:text-slate-700 p-1 rounded-lg hover:bg-slate-100 transition"
+        >
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+
+      <div class="p-5 space-y-4 text-xs">
+        <!-- 1. Source -->
+        <div class="space-y-1.5">
+          <p class="font-semibold text-slate-800">1. Nguồn dữ liệu xuất:</p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label class="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer hover:border-emerald-400 transition">
+              <input type="radio" name="export-source" value="filtered" checked class="accent-emerald-600" />
+              <span class="font-medium text-slate-700">
+                Danh sách đã lọc (<strong id="export-count-filtered">0</strong> SP)
+              </span>
+            </label>
+            <label class="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer hover:border-emerald-400 transition">
+              <input type="radio" name="export-source" value="all" class="accent-emerald-600" />
+              <span class="font-medium text-slate-700">
+                Toàn bộ gốc (<strong id="export-count-all">0</strong> SP)
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 2. Limit -->
+        <div class="space-y-1.5">
+          <p class="font-semibold text-slate-800">2. Số lượng sản phẩm muốn xuất:</p>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="export-limit-preset px-2.5 py-1.5 rounded-lg border border-emerald-500 bg-emerald-50 text-emerald-700 font-semibold transition" data-limit="6">Top 6</button>
+            <button type="button" class="export-limit-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-limit="10">Top 10</button>
+            <button type="button" class="export-limit-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-limit="20">Top 20</button>
+            <button type="button" class="export-limit-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-limit="50">Top 50</button>
+            <button type="button" class="export-limit-preset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 transition" data-limit="0">Tất cả</button>
+            <input
+              id="export-limit-input"
+              type="number"
+              min="0"
+              value="6"
+              placeholder="Số lượng (0 = Tất cả)"
+              class="w-24 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        <!-- 3. Sort Order -->
+        <div class="space-y-1.5">
+          <label for="export-sort-by" class="block font-semibold text-slate-800">3. Thứ tự sắp xếp trong file Excel:</label>
+          <select
+            id="export-sort-by"
+            class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-500"
+          >
+            <option value="commission_rate_desc" selected>% Hoa hồng: Cao → Thấp</option>
+            <option value="commission_rate_asc">% Hoa hồng: Thấp → Cao</option>
+            <option value="estimated_commission_desc">Tiền hoa hồng / đơn: Cao → Thấp</option>
+            <option value="price_asc">Giá bán: Thấp → Cao</option>
+            <option value="price_desc">Giá bán: Cao → Thấp</option>
+            <option value="sales_desc">Lượt bán: Cao → Thấp</option>
+            <option value="current_order">Giữ nguyên thứ tự đang xem trên web</option>
+          </select>
+        </div>
+
+        <!-- 4. Structure -->
+        <div class="space-y-1.5">
+          <p class="font-semibold text-slate-800">4. Cấu trúc file Excel:</p>
+          <div class="space-y-1.5">
+            <label class="flex items-start gap-2 p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer hover:border-emerald-400 transition">
+              <input type="radio" name="export-mode" value="both" checked class="mt-0.5 accent-emerald-600" />
+              <div>
+                <span class="font-semibold text-slate-800">2 Sheet (Tong_Hop ngang + Chi_Tiet dọc)</span>
+                <p class="text-[11px] text-slate-500">Sheet Tong_Hop gom 1 dòng gồm Link 1 → Link N; Sheet Chi_Tiet liệt kê đầy đủ.</p>
+              </div>
+            </label>
+            <label class="flex items-start gap-2 p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer hover:border-emerald-400 transition">
+              <input type="radio" name="export-mode" value="detail_only" class="mt-0.5 accent-emerald-600" />
+              <div>
+                <span class="font-semibold text-slate-800">Chỉ xuất Sheet Chi_Tiet (mỗi sản phẩm 1 dòng)</span>
+                <p class="text-[11px] text-slate-500">Gọn nhẹ, dễ lọc/pivot khi xuất số lượng lớn (20–150 sản phẩm).</p>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <!-- 5. Group Name & SubID -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="export-modal-group-name" class="block font-semibold text-slate-800 mb-1">Tên nhóm (Cột A):</label>
+            <input
+              id="export-modal-group-name"
+              type="text"
+              placeholder="VD: Sữa rửa mặt Cerave"
+              class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-500"
+            />
+          </div>
+          <div>
+            <label for="export-modal-subid" class="block font-semibold text-slate-800 mb-1">SubID (tùy chọn):</label>
+            <input
+              id="export-modal-subid"
+              type="text"
+              placeholder="VD: tiktok_v1"
+              class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          id="btn-confirm-export-excel"
+          class="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs sm:text-sm font-bold shadow-sm transition disabled:opacity-60 disabled:cursor-not-allowed"
+        >
+          <span id="btn-confirm-export-icon"><i data-lucide="download" class="w-4 h-4"></i></span>
+          <span
+            id="btn-confirm-export-spinner"
+            class="hidden w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin"
+          ></span>
+          <span id="btn-confirm-export-label">Tải xuống Excel (.xlsx)</span>
+        </button>
+      </div>
+    </div>
+  </div>
 
   <!-- Cookie Settings Modal -->
   <div
