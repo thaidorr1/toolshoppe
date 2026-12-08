@@ -1,0 +1,8 @@
+venv/
+.env
+data/session_cookies.json
+data/playwright_profile/
+__pycache__/
+*.py[cod]
+chrome_affiliate_profile/
+chrome_profiles/

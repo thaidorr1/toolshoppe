@@ -1,0 +1,359 @@
+"""Service for extracting product search keywords using Gemini AI (with retry & regex fallback)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from typing import Any
+
+import httpx
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+from backend.config import settings
+from backend.services.input_parser import parse_url_metadata
+
+logger = logging.getLogger(__name__)
+
+MAX_GEMINI_RETRIES = 3
+RETRY_BACKOFF_SECONDS = (1.0, 2.0, 3.5)
+
+PROMO_SPAM_PATTERNS = [
+    r"\[[^\]]*\]",
+    r"\([^\)]*(?:freeship|sale|xả kho|giảm giá|chính hãng|hoàn xu|hỏa tốc|flash)[^\)]*\)",
+    r"\b(?:freeship|free\s*ship|chính\s*hãng|hoàn\s*xu|mã\s*giảm\s*giá|giảm\s*sốc|giá\s*rẻ|giá\s*sỉ|tận\s*kho|hot\s*trend|siêu\s*hot|bán\s*chạy|flash\s*sale|sale\s*sốc|sale|xả\s*kho|fullbox|full\s*box|loại\s*1|hỏa\s*tốc|nhập\s*mã|tặng\s*kèm|voucher|deal\s*sốc|siêu\s*rẻ|cam\s*kết|bảo\s*hành\s*\d+\s*(?:tháng|năm))\b",
+]
+
+
+class MissingGeminiAPIKeyError(ValueError):
+    """Raised when GEMINI_API_KEY is not configured in environment/.env."""
+
+
+class KeywordExtractionResult(BaseModel):
+    product_name: str = Field(
+        ...,
+        description="Tên sản phẩm đã được làm sạch, chuẩn tiếng Việt, không chứa từ rác quảng cáo.",
+    )
+    main_keyword: str = Field(
+        ...,
+        description="Từ khóa tìm kiếm chính xác nhất trên Shopee, ngắn gọn dài khoảng 3-6 từ.",
+    )
+    alternative_keywords: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Tối đa 2 từ khóa mở rộng sát nghĩa (bỏ bớt tính từ quá hẹp, đồng nghĩa hoặc theo kiểu dáng/công dụng) "
+            "để tăng độ phủ và tìm thêm nhiều shop tương tự trên Shopee."
+        ),
+    )
+
+
+IMAGE_EXTRACTION_PROMPT = """Bạn là chuyên gia tìm kiếm sản phẩm trên sàn thương mại điện tử Shopee Việt Nam.
+Hãy quan sát thật kỹ hình ảnh sản phẩm và phân tích chi tiết:
+1. Loại sản phẩm chính xác là gì?
+2. Kiểu dáng, thiết kế, màu sắc hoặc cấu tạo đặc trưng.
+3. Chất liệu và công dụng chính.
+4. Các đặc điểm nhận diện nổi bật (nhãn hiệu nếu nhìn rõ, tính năng đặc biệt, phiên bản).
+
+Dựa trên phân tích đó, hãy trả về JSON đúng cấu trúc:
+- product_name: Tên sản phẩm đầy đủ, rõ ràng, tự nhiên bằng tiếng Việt.
+- main_keyword: Từ khóa tìm kiếm chính xác nhất trên Shopee (dài 3-6 từ, cụ thể, KHÔNG quá chung chung kiểu "áo đẹp" hay "đồ gia dụng").
+- alternative_keywords: Đúng 3 từ khóa mở rộng ở mức độ vừa phải (bỏ bớt các tính từ quá hẹp, kết hợp từ đồng nghĩa/phong cách/công dụng để tăng độ phủ tìm được 20-40 sản phẩm tương tự). Ví dụ với "Áo thun đại bàng cờ Mỹ" -> ["áo thun đại bàng", "áo thun in hình cờ mỹ", "áo thun unisex retro"].
+"""
+
+TEXT_EXTRACTION_PROMPT_TEMPLATE = """Bạn là chuyên gia tối ưu từ khóa tìm kiếm sản phẩm trên Shopee Việt Nam.
+Đầu vào thô từ người dùng hoặc tiêu đề trang web:
+"{raw_text}"
+
+Hãy thực hiện:
+1. Loại bỏ toàn bộ từ rác quảng cáo, khuyến mãi, ký tự đặc biệt (ví dụ: [Mã giảm giá], [FREESHIP], Freeship, Chính hãng, Hoàn xu, Sale, Hot trend, Giảm sốc, Giá rẻ, emoji, dấu ngoặc vuông...).
+2. Chuẩn hóa tên sản phẩm rõ ràng, đúng trọng tâm bằng tiếng Việt.
+3. Tạo 1 từ khóa tìm kiếm chính xác nhất trên Shopee (3-6 từ).
+4. Tạo đúng 3 từ khóa mở rộng ở mức độ vừa phải (bỏ bớt tính từ quá hẹp, dùng từ đồng nghĩa / phong cách / công dụng để tăng độ phủ tìm được nhiều shop bán sản phẩm tương tự).
+   Ví dụ: với "Áo thun đại bàng cờ Mỹ" -> ["áo thun đại bàng", "áo thun in hình cờ mỹ", "áo thun unisex retro"].
+
+Trả về JSON đúng cấu trúc schema đã định nghĩa.
+"""
+
+
+def _get_genai_client() -> genai.Client:
+    api_key = settings.GEMINI_API_KEY.strip()
+    if not api_key:
+        raise MissingGeminiAPIKeyError(
+            "Chưa cấu hình GEMINI_API_KEY trong file .env. "
+            "Vui lòng thêm GEMINI_API_KEY=<your_api_key> vào file .env rồi thử lại."
+        )
+    return genai.Client(api_key=api_key)
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    text = str(exc).upper()
+    return any(
+        marker in text
+        for marker in (
+            "503",
+            "UNAVAILABLE",
+            "OVERLOADED",
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "DEADLINE_EXCEEDED",
+            "TIMEOUT",
+            "INTERNAL",
+        )
+    )
+
+
+def _call_gemini_with_retry(
+    client: genai.Client,
+    contents: Any,
+    config: types.GenerateContentConfig,
+) -> Any:
+    """Call Gemini with up to 3 retries on transient 503 UNAVAILABLE / overloaded errors."""
+    last_exc: Exception | None = None
+    for attempt in range(MAX_GEMINI_RETRIES):
+        try:
+            return client.models.generate_content(
+                model=settings.GEMINI_MODEL,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if _is_transient_gemini_error(exc) and attempt < MAX_GEMINI_RETRIES - 1:
+                delay = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+                logger.warning(
+                    "Gemini API transient error (attempt %d/%d): %s. Retrying in %.1fs...",
+                    attempt + 1,
+                    MAX_GEMINI_RETRIES,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Gemini API call failed unexpectedly.")
+
+
+def _parse_structured_response(response: Any) -> KeywordExtractionResult:
+    if getattr(response, "parsed", None) is not None:
+        parsed = response.parsed
+        if isinstance(parsed, KeywordExtractionResult):
+            return parsed
+        return KeywordExtractionResult.model_validate(parsed)
+
+    text = getattr(response, "text", None)
+    if not text:
+        raise RuntimeError("Gemini không trả về nội dung hợp lệ.")
+    return KeywordExtractionResult.model_validate_json(text)
+
+
+def _clean_alternative_keywords(main_kw: str, alts: list[str], max_count: int = 2) -> list[str]:
+    cleaned: list[str] = []
+    seen = {main_kw.strip().lower()}
+    for kw in alts:
+        val = " ".join(str(kw).split()).strip()
+        if val and val.lower() not in seen:
+            seen.add(val.lower())
+            cleaned.append(val)
+        if len(cleaned) >= max_count:
+            break
+    return cleaned
+
+
+def _regex_fallback_extract(raw_text: str, expand: bool = True) -> KeywordExtractionResult:
+    """Fallback keyword cleaner & expander using regex when Gemini API is overloaded."""
+    cleaned = raw_text
+    for pattern in PROMO_SPAM_PATTERNS:
+        cleaned = re.sub(pattern, " ", cleaned, flags=re.IGNORECASE)
+
+    # Remove non-word decorative symbols while preserving Vietnamese diacritics
+    cleaned = re.sub(r"[|_~*#@!•★☆🔥💥⚡✅❌❤️]+", " ", cleaned)
+    cleaned = re.sub(r"\s*[-/|,;:]+\s*", " ", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+
+    if not cleaned:
+        cleaned = " ".join(raw_text.split()).strip()
+
+    tokens = cleaned.split()
+    main_keyword = " ".join(tokens[:5]) if len(tokens) > 5 else cleaned
+
+    if not expand:
+        return KeywordExtractionResult(
+            product_name=cleaned,
+            main_keyword=main_keyword,
+            alternative_keywords=[],
+        )
+
+    candidates: list[str] = []
+    if len(tokens) >= 4:
+        candidates.append(" ".join(tokens[:3]))
+        candidates.append(" ".join(tokens[:2] + tokens[-2:]))
+        candidates.append(" ".join(tokens[:2] + tokens[3:5]))
+    elif len(tokens) == 3:
+        candidates.append(" ".join(tokens[:2]))
+        candidates.append(f"{tokens[0]} {tokens[2]}")
+        candidates.append(f"{cleaned} chính hãng")
+    elif len(tokens) == 2:
+        candidates.append(f"{cleaned} cao cấp")
+        candidates.append(f"{cleaned} giá tốt")
+        candidates.append(tokens[0])
+    else:
+        candidates.append(f"{cleaned} cao cấp")
+        candidates.append(f"{cleaned} hot trend")
+
+    alts = _clean_alternative_keywords(main_keyword, candidates, max_count=2)
+    return KeywordExtractionResult(
+        product_name=cleaned,
+        main_keyword=main_keyword,
+        alternative_keywords=alts,
+    )
+
+
+def extract_from_image(image_bytes: bytes, mime_type: str) -> KeywordExtractionResult:
+    """Analyze a product image with Gemini (with 3x retry) and return structured Shopee keywords."""
+    if not image_bytes:
+        raise ValueError("Dữ liệu ảnh rỗng.")
+
+    client = _get_genai_client()
+    image_part = types.Part.from_bytes(
+        data=image_bytes,
+        mime_type=mime_type or "image/jpeg",
+    )
+
+    response = _call_gemini_with_retry(
+        client,
+        contents=[IMAGE_EXTRACTION_PROMPT, image_part],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=KeywordExtractionResult,
+            temperature=0.25,
+        ),
+    )
+    result = _parse_structured_response(response)
+    result.alternative_keywords = _clean_alternative_keywords(
+        result.main_keyword, result.alternative_keywords, max_count=2
+    )
+    return result
+
+
+def extract_from_text(raw_text: str, expand: bool = True) -> KeywordExtractionResult:
+    """Clean raw product text and optionally expand into 1 main + 3 broad Shopee keywords."""
+    cleaned_input = " ".join(raw_text.split()).strip()
+    if not cleaned_input:
+        raise ValueError("Tên sản phẩm hoặc mô tả đầu vào không được để trống.")
+
+    if not expand:
+        return KeywordExtractionResult(
+            product_name=cleaned_input,
+            main_keyword=cleaned_input,
+            alternative_keywords=[],
+        )
+
+    try:
+        client = _get_genai_client()
+    except MissingGeminiAPIKeyError:
+        logger.warning("GEMINI_API_KEY missing; falling back to regex keyword extractor.")
+        return _regex_fallback_extract(cleaned_input, expand=expand)
+
+    prompt = TEXT_EXTRACTION_PROMPT_TEMPLATE.format(raw_text=cleaned_input)
+
+    try:
+        response = _call_gemini_with_retry(
+            client,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=KeywordExtractionResult,
+                temperature=0.25,
+            ),
+        )
+        result = _parse_structured_response(response)
+        result.alternative_keywords = _clean_alternative_keywords(
+            result.main_keyword, result.alternative_keywords, max_count=3
+        )
+        return result
+    except Exception as exc:
+        logger.warning(
+            "Gemini text extraction failed after retries (%s); falling back to regex extractor.",
+            exc,
+        )
+        return _regex_fallback_extract(cleaned_input, expand=expand)
+
+
+async def _download_image(image_url: str) -> tuple[bytes, str]:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+        response = await client.get(image_url)
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+        if not content_type.startswith("image/"):
+            content_type = "image/jpeg"
+        return response.content, content_type
+
+
+async def extract_keywords(
+    image_bytes: bytes | None = None,
+    mime_type: str | None = None,
+    url: str | None = None,
+    product_name: str | None = None,
+    expand: bool = True,
+) -> dict[str, Any]:
+    """Unified coordinator for extracting Shopee search keywords from image, URL, or text."""
+    if image_bytes:
+        result = await asyncio.to_thread(
+            extract_from_image,
+            image_bytes,
+            mime_type or "image/jpeg",
+        )
+        return {
+            **result.model_dump(),
+            "source": "image",
+        }
+
+    if url and url.strip():
+        metadata = await parse_url_metadata(url)
+        raw_title = (metadata.get("raw_title") or "").strip()
+        image_url = metadata.get("image_url")
+        final_url = metadata.get("final_url") or url.strip()
+
+        if raw_title:
+            result = await asyncio.to_thread(extract_from_text, raw_title, expand)
+            return {
+                **result.model_dump(),
+                "source": "url_title",
+                "raw_title": raw_title,
+                "image_url": image_url,
+                "final_url": final_url,
+            }
+
+        if image_url:
+            downloaded_bytes, downloaded_mime = await _download_image(image_url)
+            result = await asyncio.to_thread(
+                extract_from_image,
+                downloaded_bytes,
+                downloaded_mime,
+            )
+            return {
+                **result.model_dump(),
+                "source": "url_image",
+                "raw_title": "",
+                "image_url": image_url,
+                "final_url": final_url,
+            }
+
+        raise ValueError(
+            "Không thể trích xuất tiêu đề hoặc hình ảnh sản phẩm từ URL này. "
+            "Hãy thử nhập trực tiếp tên sản phẩm hoặc tải ảnh lên."
+        )
+
+    if product_name and product_name.strip():
+        result = await asyncio.to_thread(extract_from_text, product_name, expand)
+        return {
+            **result.model_dump(),
+            "source": "text",
+        }
+
+    raise ValueError("Vui lòng cung cấp ít nhất một đầu vào: ảnh, đường link URL, hoặc tên sản phẩm.")

@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Shopee Affiliate Bridge</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 310px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 14px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #f97316, #dc2626);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 14px;
+    }
+    h1 {
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .subtitle {
+      font-size: 11px;
+      color: #64748b;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #94a3b8;
+      flex-shrink: 0;
+    }
+    .dot.online {
+      background: #10b981;
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+    }
+    .dot.offline {
+      background: #ef4444;
+      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2);
+    }
+    .meta {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #64748b;
+      word-break: break-all;
+    }
+    .field {
+      margin-bottom: 8px;
+    }
+    .field label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: #334155;
+      margin-bottom: 3px;
+    }
+    .field input {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      font-size: 12px;
+      color: #0f172a;
+      background: #f8fafc;
+      outline: none;
+    }
+    .field input:focus {
+      border-color: #f97316;
+      background: #ffffff;
+    }
+    .btn {
+      width: 100%;
+      border: none;
+      border-radius: 9px;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-save {
+      background: #0f172a;
+      color: #ffffff;
+    }
+    .btn-save:hover {
+      background: #1e293b;
+    }
+    .btn-primary {
+      background: linear-gradient(90deg, #f97316, #dc2626);
+      color: #ffffff;
+    }
+    .btn-primary:hover {
+      opacity: 0.94;
+    }
+    .save-msg {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #059669;
+      font-weight: 600;
+      min-height: 15px;
+      text-align: center;
+    }
+    .note {
+      margin-top: 8px;
+      font-size: 10.5px;
+      color: #64748b;
+      line-height: 1.4;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="logo">S</div>
+    <div>
+      <h1>Shopee Affiliate Bridge</h1>
+      <div class="subtitle">Cầu nối Local &amp; Render Cloud</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="status-row">
+      <span id="status-dot" class="dot"></span>
+      <span id="status-text">Đang kiểm tra kết nối...</span>
+    </div>
+    <div id="status-meta" class="meta">Server: http://127.0.0.1:8000</div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label for="input-server-url">Server URL (Local hoặc Render)</label>
+      <input
+        id="input-server-url"
+        type="url"
+        placeholder="https://ten-app.onrender.com"
+      />
+    </div>
+    <div class="field">
+      <label for="input-bridge-secret">Bridge Secret (khớp BRIDGE_SECRET)</label>
+      <input
+        id="input-bridge-secret"
+        type="password"
+        placeholder="Để trống nếu không đặt mật khẩu"
+      />
+    </div>
+    <button id="btn-save-config" class="btn btn-save" type="button">
+      Lưu cấu hình
+    </button>
+    <div id="save-msg" class="save-msg"></div>
+  </div>
+
+  <button id="btn-open-offer" class="btn btn-primary" type="button">
+    Mở Shopee Affiliate Offer
+  </button>
+  <p class="note">
+    Giữ mở 1 tab <strong>affiliate.shopee.vn/offer/product_offer</strong> đã đăng nhập để cầu nối luôn sẵn sàng.
+  </p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

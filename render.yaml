@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: shopee-high-commission-finder
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.11"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BRIDGE_SECRET
+        sync: false
+      - key: DEFAULT_SHOPEE_COOKIE
+        sync: false
+      - key: MOCK_MODE
+        value: "false"

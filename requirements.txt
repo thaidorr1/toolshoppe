@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-multipart
+httpx
+curl-cffi
+beautifulsoup4
+google-genai
+pydantic-settings
+python-dotenv
+pillow
+openpyxl
