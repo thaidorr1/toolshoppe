@@ -216,7 +216,6 @@ const els = {
   btnRefreshPublishJobs: document.getElementById("btn-refresh-publish-jobs"),
   btnDownloadAllZip: document.getElementById("btn-download-all-zip"),
   btnStartBatchPublish: document.getElementById("btn-start-batch-publish"),
-  studioJobsList: document.getElementById("studio-jobs-list"),
 };
 
 function escapeHtml(str) {
@@ -1837,7 +1836,6 @@ function updateVideoCartUI() {
   const count = state.videoCart.length;
   if (els.headerVideoCartBadge) els.headerVideoCartBadge.textContent = String(count);
   if (els.floatingCartCount) els.floatingCartCount.textContent = String(count);
-  if (els.tabQueueCount) els.tabQueueCount.textContent = String(count);
   if (els.studioCartListCount) els.studioCartListCount.textContent = String(count);
   if (els.btnOpenVideoStudioLabel) {
     els.btnOpenVideoStudioLabel.textContent = `Tạo & Đăng Video Hàng Loạt (${count} sản phẩm)`;
@@ -2006,11 +2004,12 @@ function closeVideoStudioModal() {
 }
 
 function openVideoLibraryModal() {
+  updateLibraryFilterButtonsUI();
+  renderVideoLibrary();
   if (els.videoLibraryModal) {
     els.videoLibraryModal.classList.remove("hidden");
     refreshIcons();
   }
-  updateLibraryFilterButtonsUI();
   fetchPublishJobs(false);
   startLibraryPolling();
 }
