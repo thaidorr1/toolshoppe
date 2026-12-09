@@ -81,6 +81,33 @@ async function postBridgeResult(taskId, results, error = null) {
   }
 }
 
+const OFFER_PAGE_URL = "https://affiliate.shopee.vn/offer/product_offer";
+
+function waitForTabReady(tabId, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onUpdated = (updatedTabId, info) => {
+      if (updatedTabId === tabId && info.status === "complete") {
+        done();
+      }
+    };
+    const timer = setTimeout(done, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.get(tabId, (t) => {
+      if (!chrome.runtime.lastError && t && t.status === "complete" && !t.discarded) {
+        done();
+      }
+    });
+  });
+}
+
 async function findShopeeAffiliateTab() {
   const tabs = await chrome.tabs.query({ url: "https://affiliate.shopee.vn/*" });
   if (!tabs || tabs.length === 0) {
@@ -88,6 +115,33 @@ async function findShopeeAffiliateTab() {
   }
   const offerTab = tabs.find((t) => (t.url || "").includes("/offer/product_offer"));
   return offerTab || tabs[0];
+}
+
+async function ensureAwakeShopeeTab(forceReload = false) {
+  let tab = await findShopeeAffiliateTab();
+  if (!tab || !tab.id) {
+    tab = await chrome.tabs.create({ url: OFFER_PAGE_URL, active: false });
+    if (!tab || !tab.id) return null;
+    await waitForTabReady(tab.id, 20000);
+    await sleep(1200);
+    return tab;
+  }
+
+  if (tab.discarded || forceReload) {
+    try {
+      await chrome.tabs.reload(tab.id);
+      await waitForTabReady(tab.id, 20000);
+      await sleep(1200);
+    } catch {
+      // Fallback: open a fresh offer tab
+      tab = await chrome.tabs.create({ url: OFFER_PAGE_URL, active: false });
+      if (tab && tab.id) {
+        await waitForTabReady(tab.id, 20000);
+        await sleep(1200);
+      }
+    }
+  }
+  return tab;
 }
 
 // Executed inside the MAIN world of affiliate.shopee.vn so Shopee's native JS SDK signs x-sap-ri & x-sap-sec
@@ -187,15 +241,43 @@ async function runInPageSearch(keywords, limit) {
 }
 
 // Executed inside the MAIN world of affiliate.shopee.vn to convert product URLs into s.shopee.vn shortlinks
-async function runInPageShortLinks(urls, subId) {
+async function runInPageShortLinks(urls, rawSubId) {
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const cleanUrls = Array.isArray(urls) ? urls.map((u) => String(u || "").trim()) : [];
-  const cleanedSub = String(subId || "").replace(/[^a-zA-Z0-9]/g, "");
+  const subIds = String(rawSubId || "")
+    .split(",")
+    .map((s) => s.replace(/[^a-zA-Z0-9_-]/g, "").trim())
+    .filter(Boolean)
+    .slice(0, 5);
+  const advParams = {};
+  for (let i = 0; i < subIds.length; i++) {
+    advParams[`subId${i + 1}`] = subIds[i];
+  }
   const shortlinkRe = /https?:\/\/s\.shopee\.vn\/[A-Za-z0-9_-]+/g;
 
+  const getCsrfToken = () => {
+    const raw = document.cookie || "";
+    const m1 = raw.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    if (m1 && m1[1]) return decodeURIComponent(m1[1].trim());
+    const m2 = raw.match(/(?:^|;\s*)SPC_CDS=([^;]+)/);
+    if (m2 && m2[1]) return decodeURIComponent(m2[1].trim());
+    return "";
+  };
+
+  const buildHeaders = () => {
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "affiliate-program-type": "1",
+    };
+    const csrf = getCsrfToken();
+    if (csrf) headers["x-csrftoken"] = csrf;
+    return headers;
+  };
+
   const batchMutation = `
-    mutation batchGetCustomLink($linkParams: [CustomLinkParam!], $sourceCaller: SourceCaller){
-      batchCustomLink(linkParams: $linkParams, sourceCaller: $sourceCaller){
+    mutation batchCustomLink($linkParams: [CustomLinkParam!]!, $sourceCaller: SourceCaller) {
+      batchCustomLink(linkParams: $linkParams, sourceCaller: $sourceCaller) {
         shortLink
         longLink
         failCode
@@ -211,25 +293,21 @@ async function runInPageShortLinks(urls, subId) {
   `;
 
   const results = new Array(cleanUrls.length).fill("");
-  const maxPerBatch = 5;
+  const batchSize = 3;
 
-  for (let start = 0; start < cleanUrls.length; start += maxPerBatch) {
-    if (start > 0) await delay(250);
-    const chunk = cleanUrls.slice(start, start + maxPerBatch);
-    const linkParams = chunk.map((u) => ({
+  async function processChunk(indices) {
+    const chunkUrls = indices.map((idx) => cleanUrls[idx]);
+    const linkParams = chunkUrls.map((u) => ({
       originalLink: u,
-      advancedLinkParams: cleanedSub ? { subId1: cleanedSub } : {},
+      advancedLinkParams: advParams,
     }));
 
+    // 1. Batch GraphQL endpoint with matching operationName & x-csrftoken
     try {
-      const resp = await fetch("/api/v3/gql?q=batchCustomLink", {
+      const resp = await fetch("https://affiliate.shopee.vn/api/v3/gql?q=batchCustomLink", {
         method: "POST",
         credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "Affiliate-Program-Type": "1",
-        },
+        headers: buildHeaders(),
         body: JSON.stringify({
           operationName: "batchCustomLink",
           query: batchMutation,
@@ -239,38 +317,45 @@ async function runInPageShortLinks(urls, subId) {
           },
         }),
       });
-      const data = await resp.json().catch(() => null);
-      const arr = data && data.data && Array.isArray(data.data.batchCustomLink)
-        ? data.data.batchCustomLink
-        : [];
-      for (let i = 0; i < chunk.length; i++) {
-        const sl = arr[i] && typeof arr[i].shortLink === "string" ? arr[i].shortLink.trim() : "";
+      const text = await resp.text();
+      let data = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+      if (!resp.ok || (data && data.errors)) {
+        console.warn("[ShopeeBridge] batchCustomLink error:", resp.status, (data && data.errors) || text.slice(0, 220));
+      }
+      const arr = data && data.data && Array.isArray(data.data.batchCustomLink) ? data.data.batchCustomLink : [];
+      for (let i = 0; i < indices.length; i++) {
+        const entry = arr[i];
+        const sl = entry && typeof entry.shortLink === "string" ? entry.shortLink.trim() : "";
         if (sl && sl.includes("s.shopee.vn/")) {
-          results[start + i] = sl;
+          results[indices[i]] = sl;
+        } else if (entry && entry.failCode) {
+          console.warn("[ShopeeBridge] batchCustomLink failCode:", entry.failCode, "url:", chunkUrls[i]);
         }
       }
-    } catch {
-      // Fallback per-URL below
+    } catch (err) {
+      console.warn("[ShopeeBridge] batchCustomLink exception:", err);
     }
 
-    // Fallback per-URL for any missing shortLink in this chunk
-    for (let i = 0; i < chunk.length; i++) {
-      if (results[start + i] || !chunk[i]) continue;
+    // 2. Single fallback: POST https://affiliate.shopee.vn/api/v3/gql?q=generateShortLink
+    for (let i = 0; i < indices.length; i++) {
+      const targetIdx = indices[i];
+      if (results[targetIdx] || !cleanUrls[targetIdx]) continue;
       try {
-        const sResp = await fetch("/api/v3/gql", {
+        const sResp = await fetch("https://affiliate.shopee.vn/api/v3/gql?q=generateShortLink", {
           method: "POST",
           credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            "Affiliate-Program-Type": "1",
-          },
+          headers: buildHeaders(),
           body: JSON.stringify({
             operationName: "GenerateShortLink",
             query: singleMutation,
             variables: {
-              originUrl: chunk[i],
-              subIds: cleanedSub ? [cleanedSub] : [],
+              originUrl: cleanUrls[targetIdx],
+              subIds,
             },
           }),
         });
@@ -280,6 +365,13 @@ async function runInPageShortLinks(urls, subId) {
           sData = JSON.parse(sText);
         } catch {
           sData = null;
+        }
+        if (!sResp.ok || (sData && sData.errors)) {
+          console.warn(
+            "[ShopeeBridge] generateShortLink error:",
+            sResp.status,
+            (sData && sData.errors) || sText.slice(0, 220)
+          );
         }
         let sl =
           sData &&
@@ -293,15 +385,72 @@ async function runInPageShortLinks(urls, subId) {
           if (matches && matches.length > 0) sl = matches[0];
         }
         if (sl && sl.includes("s.shopee.vn/")) {
-          results[start + i] = sl;
+          results[targetIdx] = sl;
         }
-      } catch {
-        // leave empty
+      } catch (err) {
+        console.warn("[ShopeeBridge] generateShortLink exception:", err);
       }
     }
   }
 
+  for (let start = 0; start < cleanUrls.length; start += batchSize) {
+    if (start > 0) await delay(250);
+    const indices = [];
+    for (let j = start; j < Math.min(cleanUrls.length, start + batchSize); j++) {
+      if (cleanUrls[j]) indices.push(j);
+    }
+    if (indices.length) {
+      await processChunk(indices);
+    }
+  }
+
+  // Automatic 1x retry for any failed URLs
+  const failedIndices = [];
+  for (let i = 0; i < cleanUrls.length; i++) {
+    if (cleanUrls[i] && !results[i]) failedIndices.push(i);
+  }
+  if (failedIndices.length > 0) {
+    await delay(350);
+    for (let start = 0; start < failedIndices.length; start += batchSize) {
+      if (start > 0) await delay(250);
+      await processChunk(failedIndices.slice(start, start + batchSize));
+    }
+  }
+
   return results;
+}
+
+async function executeScriptWithWakeRetry(func, args) {
+  let tab = await ensureAwakeShopeeTab(false);
+  if (!tab || !tab.id) {
+    throw new Error(
+      "Không tìm thấy hoặc không thể mở tab https://affiliate.shopee.vn/offer/product_offer trên Chrome."
+    );
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: "MAIN",
+        args,
+        func,
+      });
+      const out = injected && injected[0] ? injected[0].result : null;
+      if (Array.isArray(out)) {
+        return out;
+      }
+    } catch (err) {
+      if (attempt === 1) throw err;
+    }
+
+    // Tab may be asleep/frozen by Chrome -> wake/reload tab and retry once
+    tab = await ensureAwakeShopeeTab(true);
+    if (!tab || !tab.id) {
+      throw new Error("Tab Shopee Affiliate không phản hồi sau khi đánh thức.");
+    }
+  }
+  return null;
 }
 
 async function handleTask(task) {
@@ -309,26 +458,10 @@ async function handleTask(task) {
   const command = String(task.command || "search");
 
   try {
-    const tab = await findShopeeAffiliateTab();
-    if (!tab || !tab.id) {
-      await postBridgeResult(
-        taskId,
-        null,
-        "Không tìm thấy tab https://affiliate.shopee.vn/offer/product_offer đang mở trên Chrome. Hãy mở tab đó và đăng nhập sẵn!"
-      );
-      return;
-    }
-
     if (command === "generate_shortlinks") {
       const urls = Array.isArray(task.urls) ? task.urls : [];
       const subId = String(task.sub_id || "").trim();
-      const injected = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        world: "MAIN",
-        args: [urls, subId],
-        func: runInPageShortLinks,
-      });
-      const links = injected && injected[0] ? injected[0].result : null;
+      const links = await executeScriptWithWakeRetry(runInPageShortLinks, [urls, subId]);
       if (!Array.isArray(links)) {
         await postBridgeResult(taskId, null, "Không nhận được danh sách link rút gọn từ tab Shopee Affiliate.");
         return;
@@ -340,14 +473,7 @@ async function handleTask(task) {
     const keywords = Array.isArray(task.keywords) ? task.keywords : [];
     const limit = Number(task.limit) || 20;
 
-    const injected = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: "MAIN",
-      args: [keywords, limit],
-      func: runInPageSearch,
-    });
-
-    const results = injected && injected[0] ? injected[0].result : null;
+    const results = await executeScriptWithWakeRetry(runInPageSearch, [keywords, limit]);
     if (!Array.isArray(results)) {
       await postBridgeResult(
         taskId,

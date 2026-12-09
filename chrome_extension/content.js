@@ -1,10 +1,9 @@
 // Keep the MV3 Service Worker awake while a Shopee Affiliate tab is open
-// and expose product image gallery & buyer review media extraction helpers
+// and handle short-link generation requests directly inside affiliate.shopee.vn
 
 function pingServiceWorker() {
   try {
     chrome.runtime.sendMessage({ type: "KEEP_ALIVE" }, () => {
-      // Ignore transient errors if the extension reloads
       void chrome.runtime.lastError;
     });
   } catch {
@@ -12,109 +11,209 @@ function pingServiceWorker() {
   }
 }
 
-function normalizeShopeeImageUrl(raw) {
-  if (!raw || typeof raw !== "string") return "";
-  const cleaned = raw.trim();
-  if (!cleaned) return "";
-  if (/^https?:\/\//i.test(cleaned)) {
-    return cleaned.replace(/_tn(\.[a-zA-Z0-9]+)?(\?.*)?$/, "$1$2");
-  }
-  return `https://down-vn.img.susercontent.com/file/${cleaned.replace(/^\/+/, "").replace(/_tn$/, "")}`;
+function getShopeeCsrfToken() {
+  const raw = document.cookie || "";
+  const matchCsrf = raw.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+  if (matchCsrf && matchCsrf[1]) return decodeURIComponent(matchCsrf[1].trim());
+  const matchSpcCds = raw.match(/(?:^|;\s*)SPC_CDS=([^;]+)/);
+  if (matchSpcCds && matchSpcCds[1]) return decodeURIComponent(matchSpcCds[1].trim());
+  return "";
 }
 
-function extractVisibleProductGallery() {
-  const urls = [];
-  const seen = new Set();
-  const imgs = document.querySelectorAll('img[src*="susercontent.com"], img[src*="shopee"]');
-  for (const img of imgs) {
-    const src = normalizeShopeeImageUrl(img.currentSrc || img.src || "");
-    if (!src || seen.has(src)) continue;
-    if (img.naturalWidth > 0 && img.naturalWidth < 160) continue;
-    seen.add(src);
-    urls.push(src);
-    if (urls.length >= 12) break;
+function parseSubIdsList(rawSubId) {
+  if (Array.isArray(rawSubId)) {
+    return rawSubId
+      .map((s) => String(s || "").replace(/[^a-zA-Z0-9_-]/g, "").trim())
+      .filter(Boolean)
+      .slice(0, 5);
   }
-  return urls;
+  return String(rawSubId || "")
+    .split(",")
+    .map((s) => s.replace(/[^a-zA-Z0-9_-]/g, "").trim())
+    .filter(Boolean)
+    .slice(0, 5);
 }
 
-async function fetchShopeeBuyerReviewMedia(shopId, itemId) {
-  const reviewVideos = [];
-  const reviewImages = [];
-  const reviewComments = [];
-  const seenV = new Set();
-  const seenI = new Set();
-  const seenC = new Set();
-  if (!shopId || !itemId) {
-    return { review_videos: reviewVideos, review_images: reviewImages, review_comments: reviewComments };
+function buildAdvancedLinkParams(subIds) {
+  const params = {};
+  for (let i = 0; i < Math.min(5, subIds.length); i++) {
+    params[`subId${i + 1}`] = subIds[i];
   }
+  return params;
+}
 
-  try {
-    const ratingsUrl =
-      `https://shopee.vn/api/v2/item/get_ratings?itemid=${encodeURIComponent(itemId)}` +
-      `&shopid=${encodeURIComponent(shopId)}&filter=3&type=3&limit=15&offset=0`;
-    const resp = await fetch(ratingsUrl, {
-      method: "GET",
-      credentials: "include",
-      headers: { Accept: "application/json" },
-    });
-    if (resp.ok) {
-      const json = await resp.json().catch(() => ({}));
-      const ratings = (json && json.data && Array.isArray(json.data.ratings)) ? json.data.ratings : [];
-      for (const r of ratings) {
-        if (Array.isArray(r.videos)) {
-          for (const v of r.videos) {
-            let u = v && typeof v.url === "string" ? v.url.trim() : "";
-            if (u.startsWith("//")) u = `https:${u}`;
-            if (/^https?:\/\//i.test(u) && !seenV.has(u)) {
-              seenV.add(u);
-              reviewVideos.push(u);
-            }
-          }
-        }
-        if (Array.isArray(r.images)) {
-          for (const img of r.images) {
-            const u = normalizeShopeeImageUrl(img);
-            if (u && !seenI.has(u)) {
-              seenI.add(u);
-              reviewImages.push(u);
-            }
-          }
-        }
-        const commentText = String(r.comment || "").replace(/\s+/g, " ").trim();
-        const lc = commentText.toLowerCase();
-        if (
-          commentText.length >= 18 &&
-          commentText.length <= 180 &&
-          !lc.includes("nhận xu") &&
-          !lc.includes("mang tính chất") &&
-          !seenC.has(lc)
-        ) {
-          seenC.add(lc);
-          reviewComments.push(commentText);
-        }
+async function generateShortLinksViaShopee(urls, rawSubId) {
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const cleanUrls = Array.isArray(urls) ? urls.map((u) => String(u || "").trim()) : [];
+  const subIds = parseSubIdsList(rawSubId);
+  const advParams = buildAdvancedLinkParams(subIds);
+  const shortlinkRe = /https?:\/\/s\.shopee\.vn\/[A-Za-z0-9_-]+/g;
+
+  const batchMutation = `
+    mutation batchCustomLink($linkParams: [CustomLinkParam!]!, $sourceCaller: SourceCaller) {
+      batchCustomLink(linkParams: $linkParams, sourceCaller: $sourceCaller) {
+        shortLink
+        longLink
+        failCode
       }
     }
-  } catch {
-    // Ignore CORS or network failures
+  `;
+  const singleMutation = `
+    mutation GenerateShortLink($originUrl: String!, $subIds: [String!]) {
+      generateShortLink(input: {originUrl: $originUrl, subIds: $subIds}) {
+        shortLink
+      }
+    }
+  `;
+
+  const buildHeaders = () => {
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "affiliate-program-type": "1",
+    };
+    const csrf = getShopeeCsrfToken();
+    if (csrf) {
+      headers["x-csrftoken"] = csrf;
+    }
+    return headers;
+  };
+
+  const results = new Array(cleanUrls.length).fill("");
+  const batchSize = 3;
+
+  async function processChunk(indices) {
+    const chunkUrls = indices.map((idx) => cleanUrls[idx]);
+    const linkParams = chunkUrls.map((u) => ({
+      originalLink: u,
+      advancedLinkParams: advParams,
+    }));
+
+    // 1. Batch GraphQL: POST https://affiliate.shopee.vn/api/v3/gql?q=batchCustomLink
+    try {
+      const resp = await fetch("https://affiliate.shopee.vn/api/v3/gql?q=batchCustomLink", {
+        method: "POST",
+        credentials: "include",
+        headers: buildHeaders(),
+        body: JSON.stringify({
+          operationName: "batchCustomLink",
+          query: batchMutation,
+          variables: {
+            linkParams,
+            sourceCaller: "CUSTOM_LINK_CALLER",
+          },
+        }),
+      });
+      const text = await resp.text();
+      let data = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+      if (!resp.ok || (data && data.errors)) {
+        console.warn("[ShopeeBridge] batchCustomLink error:", resp.status, (data && data.errors) || text.slice(0, 220));
+      }
+      const arr = data && data.data && Array.isArray(data.data.batchCustomLink) ? data.data.batchCustomLink : [];
+      for (let i = 0; i < indices.length; i++) {
+        const entry = arr[i];
+        const sl = entry && typeof entry.shortLink === "string" ? entry.shortLink.trim() : "";
+        if (sl && sl.includes("s.shopee.vn/")) {
+          results[indices[i]] = sl;
+        } else if (entry && entry.failCode) {
+          console.warn("[ShopeeBridge] batchCustomLink failCode:", entry.failCode, "url:", chunkUrls[i]);
+        }
+      }
+    } catch (err) {
+      console.warn("[ShopeeBridge] batchCustomLink network exception:", err);
+    }
+
+    // 2. Single fallback: POST https://affiliate.shopee.vn/api/v3/gql?q=generateShortLink
+    for (let i = 0; i < indices.length; i++) {
+      const targetIdx = indices[i];
+      if (results[targetIdx] || !cleanUrls[targetIdx]) continue;
+      try {
+        const sResp = await fetch("https://affiliate.shopee.vn/api/v3/gql?q=generateShortLink", {
+          method: "POST",
+          credentials: "include",
+          headers: buildHeaders(),
+          body: JSON.stringify({
+            operationName: "GenerateShortLink",
+            query: singleMutation,
+            variables: {
+              originUrl: cleanUrls[targetIdx],
+              subIds,
+            },
+          }),
+        });
+        const sText = await sResp.text();
+        let sData = null;
+        try {
+          sData = JSON.parse(sText);
+        } catch {
+          sData = null;
+        }
+        if (!sResp.ok || (sData && sData.errors)) {
+          console.warn(
+            "[ShopeeBridge] generateShortLink error:",
+            sResp.status,
+            (sData && sData.errors) || sText.slice(0, 220)
+          );
+        }
+        let sl =
+          sData &&
+          sData.data &&
+          sData.data.generateShortLink &&
+          typeof sData.data.generateShortLink.shortLink === "string"
+            ? sData.data.generateShortLink.shortLink.trim()
+            : "";
+        if (!sl) {
+          const matches = sText.match(shortlinkRe);
+          if (matches && matches.length > 0) sl = matches[0];
+        }
+        if (sl && sl.includes("s.shopee.vn/")) {
+          results[targetIdx] = sl;
+        }
+      } catch (err) {
+        console.warn("[ShopeeBridge] generateShortLink network exception:", err);
+      }
+    }
   }
 
-  return {
-    review_videos: reviewVideos.slice(0, 8),
-    review_images: reviewImages.slice(0, 10),
-    review_comments: reviewComments.slice(0, 6),
-  };
+  // Pass 1: small batches of 3 with 250ms pacing
+  for (let start = 0; start < cleanUrls.length; start += batchSize) {
+    if (start > 0) await delay(250);
+    const indices = [];
+    for (let j = start; j < Math.min(cleanUrls.length, start + batchSize); j++) {
+      if (cleanUrls[j]) indices.push(j);
+    }
+    if (indices.length) {
+      await processChunk(indices);
+    }
+  }
+
+  // Pass 2: 1 automatic retry for any failed URLs
+  const failedIndices = [];
+  for (let i = 0; i < cleanUrls.length; i++) {
+    if (cleanUrls[i] && !results[i]) failedIndices.push(i);
+  }
+  if (failedIndices.length > 0) {
+    await delay(350);
+    for (let start = 0; start < failedIndices.length; start += batchSize) {
+      if (start > 0) await delay(250);
+      await processChunk(failedIndices.slice(start, start + batchSize));
+    }
+  }
+
+  return results;
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message) return;
-  if (message.type === "EXTRACT_SHOPEE_GALLERY") {
-    sendResponse({ ok: true, images: extractVisibleProductGallery() });
-    return;
-  }
-  if (message.type === "FETCH_PRODUCT_REVIEW_MEDIA") {
-    fetchShopeeBuyerReviewMedia(message.shopId, message.itemId)
-      .then((data) => sendResponse({ ok: true, ...data }))
-      .catch(() => sendResponse({ ok: false, review_videos: [], review_images: [] }));
+  if (message.type === "GENERATE_SHORTLINKS") {
+    generateShortLinksViaShopee(message.urls || [], message.sub_id || "")
+      .then((links) => sendResponse({ ok: true, links }))
+      .catch((err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) }));
     return true;
   }
 });

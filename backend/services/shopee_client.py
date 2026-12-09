@@ -1149,8 +1149,13 @@ class ShopeeAffiliateClient:
                     out.append(f"https://s.shopee.vn/{h}")
             return out
 
-        cleaned_sub = re.sub(r"[^a-zA-Z0-9]", "", sub_id or "")
-        sub_ids = [cleaned_sub] if cleaned_sub else []
+        sub_ids = [
+            re.sub(r"[^a-zA-Z0-9_-]", "", part).strip()
+            for part in str(sub_id or "").split(",")
+            if re.sub(r"[^a-zA-Z0-9_-]", "", part).strip()
+        ][:5]
+        cleaned_sub = ",".join(sub_ids)
+        adv_link_params = {f"subId{i + 1}": val for i, val in enumerate(sub_ids)}
 
         if self.use_open_api:
             async def _open_api_one(url: str) -> str:
@@ -1217,7 +1222,7 @@ class ShopeeAffiliateClient:
                 link_params = [
                     {
                         "originalLink": u,
-                        "advancedLinkParams": {"subId1": cleaned_sub} if cleaned_sub else {},
+                        "advancedLinkParams": adv_link_params,
                     }
                     for u in chunk
                 ]
@@ -1285,7 +1290,7 @@ class ShopeeAffiliateClient:
                         }
                         try:
                             s_resp = await session.post(
-                                SHOPEE_AFFILIATE_GQL_URL,
+                                f"{SHOPEE_AFFILIATE_GQL_URL}?q=generateShortLink",
                                 headers=headers,
                                 json=single_payload,
                             )

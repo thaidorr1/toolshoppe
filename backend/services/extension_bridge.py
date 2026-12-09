@@ -12,6 +12,7 @@ from typing import Any
 HEARTBEAT_TTL_SECONDS = 15.0
 POLL_TIMEOUT_SECONDS = 10.0
 TASK_TIMEOUT_SECONDS = 30.0
+SHORTLINK_TIMEOUT_SECONDS = 45.0
 DEFAULT_BRIDGE_TOKEN = "default"
 
 
@@ -168,7 +169,7 @@ class ExtensionBridge:
         self,
         urls: list[str],
         sub_id: str = "",
-        timeout: float = 45.0,
+        timeout: float = SHORTLINK_TIMEOUT_SECONDS,
         token: str | None = None,
     ) -> list[str]:
         """Enqueue a batch short-link conversion task for this user's Chrome Extension."""
