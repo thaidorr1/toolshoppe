@@ -1040,12 +1040,14 @@ class ShopeeAffiliateClient:
         self,
         keywords: list[str],
         limit_per_keyword: int = 50,
+        bridge_token: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         page_limit = min(50, max(20, int(limit_per_keyword or 50)))
         raw_responses = await extension_bridge.request_search(
             keywords=keywords,
             limit=page_limit,
             timeout=40.0,
+            token=bridge_token,
         )
 
         grouped: dict[str, list[dict[str, Any]]] = {kw: [] for kw in keywords}
@@ -1130,8 +1132,9 @@ class ShopeeAffiliateClient:
         urls: list[str],
         sub_id: str = "",
         session_id: str | None = None,
+        bridge_token: str | None = None,
     ) -> list[str]:
-        """Convert Shopee product URLs to real https://s.shopee.vn/... using caller's OWN Cookie (batched by 5)."""
+        """Convert Shopee product URLs to real https://s.shopee.vn/... using caller's Cookie or isolated Extension Bridge."""
         clean_urls = [str(u).strip() for u in urls if str(u).strip()]
         if not clean_urls:
             return []
@@ -1160,13 +1163,44 @@ class ShopeeAffiliateClient:
 
         sid = sanitize_session_id(session_id)
         own_cookie = self._get_own_cookie(sid)
-        if not own_cookie:
+        effective_cookie = own_cookie
+        bridge_online = extension_bridge.is_connected(bridge_token)
+        if not effective_cookie and not bridge_online:
+            fb = self._find_fallback_cookie()
+            effective_cookie = fb[1] if fb else ""
+
+        # If Extension Bridge is connected for this token and caller has no personal cookie, use Bridge directly
+        if not own_cookie and bridge_online:
+            try:
+                bridge_links = await extension_bridge.request_shortlinks(
+                    clean_urls,
+                    sub_id=cleaned_sub,
+                    token=bridge_token,
+                )
+                normalized = [
+                    str(bridge_links[i] if i < len(bridge_links) else "").strip()
+                    for i in range(len(clean_urls))
+                ]
+                print(
+                    f"[SHOPEE_DEBUG] source=extension_bridge_shortlink token={bridge_token or 'default'} input={len(clean_urls)} "
+                    f"converted={sum(1 for x in normalized if 's.shopee.vn/' in x)}",
+                    flush=True,
+                )
+                if any("s.shopee.vn/" in x for x in normalized) or not effective_cookie:
+                    return normalized
+            except Exception as bridge_exc:
+                logger.warning("Extension Bridge shortlink conversion failed (%s); trying cookie fallback.", bridge_exc)
+                if not effective_cookie:
+                    fb = self._find_fallback_cookie()
+                    effective_cookie = fb[1] if fb else ""
+
+        if not effective_cookie:
             raise ShopeeNotLoggedInError(
-                "Bạn chưa nạp Cookie Shopee Affiliate cho phiên này nên chưa thể tự động rút gọn Top 6 link s.shopee.vn."
+                "Chưa kết nối Chrome Extension Bridge và chưa nạp Cookie Shopee Affiliate để rút gọn link s.shopee.vn."
             )
 
         headers = self._build_affiliate_headers(
-            own_cookie,
+            effective_cookie,
             referer=SHOPEE_AFFILIATE_CUSTOM_LINK_URL,
             is_post=True,
         )
@@ -1278,12 +1312,69 @@ class ShopeeAffiliateClient:
                 for idx in range(len(chunk)):
                     all_converted.append(chunk_links[idx] if idx < len(chunk_links) else "")
 
+        # 3. If curl_cffi missed any URLs and Chrome Extension Bridge is online for this token, fill them via Bridge
+        missing_indices = [i for i, u in enumerate(all_converted) if "s.shopee.vn/" not in str(u or "")]
+        if missing_indices and extension_bridge.is_connected(bridge_token):
+            try:
+                missing_urls = [clean_urls[i] for i in missing_indices]
+                bridge_filled = await extension_bridge.request_shortlinks(
+                    missing_urls,
+                    sub_id=cleaned_sub,
+                    token=bridge_token,
+                )
+                for idx_pos, sl in zip(missing_indices, bridge_filled):
+                    sl_clean = str(sl or "").strip()
+                    if "s.shopee.vn/" in sl_clean:
+                        all_converted[idx_pos] = sl_clean
+            except Exception as bridge_exc:
+                logger.warning("Extension Bridge shortlink fill failed: %s", bridge_exc)
+
         print(
             f"[SHOPEE_DEBUG] source=curl_cffi_shortlink session={sid} input={len(clean_urls)} "
-            f"converted={sum(1 for x in all_converted if x)}",
+            f"converted={sum(1 for x in all_converted if 's.shopee.vn/' in x)}",
             flush=True,
         )
         return all_converted
+
+    async def convert_to_affiliate_links(
+        self,
+        urls: list[str],
+        sub_id: str = "",
+        session_id: str | None = None,
+        retries: int = 1,
+        bridge_token: str | None = None,
+    ) -> list[str]:
+        """Convert product URLs to verified https://s.shopee.vn/... links with automatic retry for failed items."""
+        clean_urls = [str(u or "").strip() for u in urls]
+        if not clean_urls:
+            return []
+
+        results = [""] * len(clean_urls)
+        pending_indices = [i for i, u in enumerate(clean_urls) if u]
+
+        for attempt in range(max(1, retries + 1)):
+            if not pending_indices:
+                break
+            batch_urls = [clean_urls[i] for i in pending_indices]
+            try:
+                converted = await self.generate_short_links(
+                    urls=batch_urls,
+                    sub_id=sub_id,
+                    session_id=session_id,
+                    bridge_token=bridge_token,
+                )
+                for pos, sl in zip(pending_indices, converted):
+                    sl_clean = str(sl or "").strip()
+                    if sl_clean.lower().startswith(("https://s.shopee.vn/", "http://s.shopee.vn/")):
+                        results[pos] = sl_clean
+            except Exception as exc:
+                logger.warning("convert_to_affiliate_links attempt %d failed: %s", attempt + 1, exc)
+
+            pending_indices = [i for i in pending_indices if not results[i]]
+            if pending_indices and attempt < retries:
+                await asyncio.sleep(1.0)
+
+        return results
 
     async def convert_to_shortlinks(
         self,
@@ -1471,6 +1562,7 @@ class ShopeeAffiliateClient:
         origin_url: str,
         sub_ids: list[str] | None = None,
         session_id: str | None = None,
+        bridge_token: str | None = None,
     ) -> str:
         """Generate a single Affiliate short link with optional SubIDs."""
         cleaned_url = origin_url.strip()
@@ -1498,7 +1590,12 @@ class ShopeeAffiliateClient:
             return str(short_link)
 
         sub_id = clean_sub_ids[0] if clean_sub_ids else ""
-        links = await self.generate_short_links([cleaned_url], sub_id=sub_id, session_id=session_id)
+        links = await self.generate_short_links(
+            [cleaned_url],
+            sub_id=sub_id,
+            session_id=session_id,
+            bridge_token=bridge_token,
+        )
         if links and links[0]:
             return links[0]
         raise RuntimeError("Không thể tạo link rút gọn s.shopee.vn cho sản phẩm này.")
@@ -1508,8 +1605,9 @@ class ShopeeAffiliateClient:
         keywords: list[str],
         limit_per_keyword: int = 20,
         session_id: str | None = None,
+        bridge_token: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Search up to 3 keywords via Chrome Extension bridge (or Open API / Mock Mode)."""
+        """Search up to 3 keywords via isolated Chrome Extension bridge (or Open API / Mock Mode)."""
         unique_keywords: list[str] = []
         seen_kw: set[str] = set()
         for kw in keywords:
@@ -1531,6 +1629,7 @@ class ShopeeAffiliateClient:
         return await self._search_keywords_via_bridge(
             keywords=unique_keywords,
             limit_per_keyword=limit_per_keyword,
+            bridge_token=bridge_token,
         )
 
     @staticmethod
@@ -1558,7 +1657,16 @@ class ShopeeAffiliateClient:
         primary_kw = reference_keywords[0] if reference_keywords else ""
         core_tokens = _extract_mandatory_core_tokens(primary_kw)
 
+        def _rank_key(item: dict[str, Any]) -> tuple[float, float, int]:
+            total_rate = _to_float(item.get("commissionRate"))
+            if total_rate <= 0:
+                total_rate = _to_float(item.get("shopeeCommissionRate")) + _to_float(item.get("sellerCommissionRate"))
+            est_comm = _to_float(item.get("estimated_commission") or item.get("commission"))
+            sales = _to_int(item.get("sales"))
+            return (total_rate, est_comm, sales)
+
         if not core_tokens:
+            ordered_items.sort(key=_rank_key, reverse=True)
             return ordered_items[:max_items]
 
         group1_exact: list[dict[str, Any]] = []
@@ -1571,228 +1679,103 @@ class ShopeeAffiliateClient:
                 group2_partial.append(item)
 
         if strict_match and len(group1_exact) >= 3:
+            group1_exact.sort(key=_rank_key, reverse=True)
             return group1_exact[:max_items]
 
-        return (group1_exact + group2_partial)[:max_items]
+        combined = group1_exact + group2_partial
+        combined.sort(key=_rank_key, reverse=True)
+        return combined[:max_items]
 
-    async def fetch_product_review_media(
-        self,
-        shop_id: str,
-        item_id: str,
-        session_id: str | None = None,
-        limit: int = 15,
-    ) -> dict[str, list[str]]:
-        """Fetch real buyer review MP4 videos, buyer photos, and authentic buyer comments from Shopee get_ratings."""
-        sid_clean = str(shop_id or "").strip()
-        iid_clean = str(item_id or "").strip()
-        review_videos: list[str] = []
-        review_images: list[str] = []
-        review_comments: list[str] = []
-        seen_v: set[str] = set()
-        seen_i: set[str] = set()
-        seen_c: set[str] = set()
-
-        if not (sid_clean.isdigit() and iid_clean.isdigit()):
-            return {"review_videos": [], "review_images": [], "review_comments": []}
-
-        cookie_header = self._get_own_cookie(session_id)
-        if not cookie_header:
-            fb = self._find_fallback_cookie()
-            cookie_header = fb[1] if fb else ""
-
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/json",
-            "Referer": f"https://shopee.vn/product/{sid_clean}/{iid_clean}",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-        if cookie_header:
-            headers["cookie"] = cookie_header
-
-        ratings_url = (
-            f"https://shopee.vn/api/v2/item/get_ratings"
-            f"?itemid={iid_clean}&shopid={sid_clean}&filter=3&type=3&limit={min(20, max(5, limit))}&offset=0"
-        )
-        detail_url = f"https://shopee.vn/api/v4/item/get?itemid={iid_clean}&shopid={sid_clean}"
-
-        spam_comment_markers = (
-            "nhận xu",
-            "mang tính chất",
-            "mang tinh chat",
-            "chưa dùng",
-            "chua dung",
-            "chưa mở",
-            "minh họa",
-            "minh hoa",
-        )
-
-        try:
-            async with AsyncSession(impersonate=CURL_IMPERSONATE, timeout=8) as client:
-                resp = await client.get(ratings_url, headers=headers)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    ratings = (data.get("data") or {}).get("ratings") or []
-                    for r in ratings:
-                        if not isinstance(r, dict):
-                            continue
-                        for v in r.get("videos") or []:
-                            if isinstance(v, dict):
-                                v_url = str(v.get("url") or "").strip()
-                                if v_url.startswith("//"):
-                                    v_url = f"https:{v_url}"
-                                if v_url.startswith(("http://", "https://")) and v_url not in seen_v:
-                                    seen_v.add(v_url)
-                                    review_videos.append(v_url)
-                        for img in r.get("images") or []:
-                            img_url = _normalize_image_url(img)
-                            if img_url and img_url not in seen_i:
-                                seen_i.add(img_url)
-                                review_images.append(img_url)
-                        # Extract authentic positive buyer comments
-                        raw_comment = " ".join(str(r.get("comment") or "").split()).strip()
-                        star = _to_int(r.get("rating_star"), 5)
-                        lowered_c = raw_comment.lower()
-                        if (
-                            star >= 4
-                            and 18 <= len(raw_comment) <= 180
-                            and not any(m in lowered_c for m in spam_comment_markers)
-                            and lowered_c not in seen_c
-                        ):
-                            seen_c.add(lowered_c)
-                            review_comments.append(raw_comment)
-
-                # Also try official shop video_info_list
-                d_resp = await client.get(detail_url, headers=headers)
-                if d_resp.status_code == 200:
-                    d_json = d_resp.json()
-                    item_obj = d_json.get("data") or d_json.get("item") or {}
-                    if isinstance(item_obj, dict):
-                        for v_url in _extract_video_urls(item_obj):
-                            if v_url not in seen_v:
-                                seen_v.add(v_url)
-                                review_videos.append(v_url)
-        except Exception as exc:
-            logger.debug("fetch_product_review_media(%s/%s) skipped: %s", sid_clean, iid_clean, exc)
-
-        return {
-            "review_videos": review_videos[:8],
-            "review_images": review_images[:10],
-            "review_comments": review_comments[:6],
-        }
-
-    async def harvest_cross_shop_media(
+    async def find_top_commission_shops_for_product(
         self,
         product: dict[str, Any],
-        sibling_products: list[dict[str, Any]] | None = None,
+        top_n: int = 5,
         session_id: str | None = None,
-        max_shops: int = 5,
-    ) -> dict[str, Any]:
-        """Cross-Shop Harvesting: scan top 3-5 highest-selling shops selling the same core product for 10-25 review videos & comments."""
-        primary_shop = str(product.get("shopId") or product.get("shop_id") or "").strip()
-        primary_item = str(product.get("itemId") or product.get("item_id") or "").strip()
-        primary_name = str(product.get("productName") or "").strip()
-        core_tokens = _extract_mandatory_core_tokens(primary_name)[:4]
+        bridge_token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Find Top N shops selling the same/similar product, ranked by highest total commissionRate."""
+        target_n = max(1, min(50, int(top_n or 5)))
+        raw_name = str(product.get("productName") or "").strip()
+        matched_kw = str(product.get("matched_keyword") or "").strip()
 
-        # Build candidate shop/item pairs starting with the selected product itself
-        candidates: list[dict[str, Any]] = [product]
-        seen_pairs: set[tuple[str, str]] = set()
-        if primary_shop and primary_item:
-            seen_pairs.add((primary_shop, primary_item))
+        # Build a clean, focused query from product name (remove promo tags & symbols)
+        cleaned = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", raw_name)
+        cleaned = re.sub(r"[^\w\sÀ-ỹ]", " ", cleaned)
+        words = [w for w in cleaned.split() if len(w) >= 2]
+        focused_query = " ".join(words[:7]).strip()
+        query = focused_query or matched_kw or raw_name[:60].strip()
 
-        matching_siblings: list[dict[str, Any]] = []
-        for sib in sibling_products or []:
-            if not isinstance(sib, dict):
-                continue
-            s_id = str(sib.get("shopId") or sib.get("shop_id") or "").strip()
-            i_id = str(sib.get("itemId") or sib.get("item_id") or "").strip()
-            if not (s_id.isdigit() and i_id.isdigit()) or (s_id, i_id) in seen_pairs:
-                continue
-            sib_name = str(sib.get("productName") or "").strip()
-            if not core_tokens or _matches_all_core_tokens(sib_name, core_tokens[:2]):
-                seen_pairs.add((s_id, i_id))
-                matching_siblings.append(sib)
-
-        # Prioritize top-selling shops (most buyer video reviews)
-        matching_siblings.sort(key=lambda x: _to_int(x.get("sales"), 0), reverse=True)
-        candidates.extend(matching_siblings[: max(0, max_shops - 1)])
-
-        all_videos: list[str] = []
-        review_videos: list[str] = []
-        official_videos: list[str] = []
-        review_images: list[str] = []
-        product_images: list[str] = []
-        review_comments: list[str] = []
-
-        seen_v: set[str] = set()
-        seen_i: set[str] = set()
-        seen_c: set[str] = set()
-
-        # 1. Collect embedded official videos & gallery images from all matched shops
-        for cand in candidates:
-            for v in _extract_video_urls(cand):
-                if v not in seen_v:
-                    seen_v.add(v)
-                    official_videos.append(v)
-                    all_videos.append(v)
-            for img in _extract_image_gallery(cand):
-                if img not in seen_i:
-                    seen_i.add(img)
-                    product_images.append(img)
-
-        # 2. Fetch get_ratings (filter=3&type=3) concurrently across top 3-5 matched shops
-        tasks = []
-        for cand in candidates[:max_shops]:
-            s_id = str(cand.get("shopId") or cand.get("shop_id") or "").strip()
-            i_id = str(cand.get("itemId") or cand.get("item_id") or "").strip()
-            if s_id.isdigit() and i_id.isdigit():
-                tasks.append(
-                    self.fetch_product_review_media(
-                        shop_id=s_id,
-                        item_id=i_id,
-                        session_id=session_id,
-                        limit=15,
-                    )
+        candidates: list[dict[str, Any]] = []
+        if query:
+            try:
+                grouped = await self.search_keywords_grouped(
+                    [query],
+                    limit_per_keyword=50,
+                    session_id=session_id,
+                    bridge_token=bridge_token,
                 )
+                candidates = grouped.get(query, [])
+            except Exception as exc:
+                logger.warning("find_top_commission_shops_for_product(%s) fallback to origin item: %s", query, exc)
 
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for res in results:
-                if not isinstance(res, dict):
-                    continue
-                for v in res.get("review_videos") or []:
-                    if v not in seen_v:
-                        seen_v.add(v)
-                        review_videos.append(v)
-                        all_videos.append(v)
-                for img in res.get("review_images") or []:
-                    if img not in seen_i:
-                        seen_i.add(img)
-                        review_images.append(img)
-                for c in res.get("review_comments") or []:
-                    lc = c.lower()
-                    if lc not in seen_c:
-                        seen_c.add(lc)
-                        review_comments.append(c)
+        # Always include the originally selected product so it is never lost
+        merged_raw = list(candidates) + [product]
 
-        # Prioritize buyer review videos before official shop videos
-        ordered_videos = (review_videos + [v for v in official_videos if v not in review_videos])[:25]
-        ordered_images = (review_images + product_images)[:18]
+        # Deduplicate by (shopId, itemId) keeping highest commissionRate
+        by_key: dict[str, dict[str, Any]] = {}
+        for item in merged_raw:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("shopId") or item.get("shop_id") or "").strip()
+            iid = str(item.get("itemId") or item.get("item_id") or "").strip()
+            key = f"{sid}_{iid}" if (sid or iid) else str(item.get("offerLink") or item.get("productName") or id(item))
+            existing = by_key.get(key)
+            if existing is None or _to_float(item.get("commissionRate")) > _to_float(existing.get("commissionRate")):
+                by_key[key] = item
 
-        return {
-            "review_videos": review_videos[:20],
-            "official_videos": official_videos[:10],
-            "all_videos": ordered_videos,
-            "review_images": review_images[:12],
-            "product_images": product_images[:12],
-            "all_images": ordered_images,
-            "review_comments": review_comments[:6],
-            "shops_scanned": len(candidates),
-            "total_videos": len(ordered_videos),
-            "total_images": len(ordered_images),
-        }
+        deduped = list(by_key.values())
+        # Filter to items reasonably relevant to the product if we have enough matches
+        core_tokens = _extract_mandatory_core_tokens(query)[:3]
+        if core_tokens:
+            relevant = [
+                it for it in deduped
+                if _matches_all_core_tokens(str(it.get("productName") or ""), core_tokens[:2])
+            ]
+            if len(relevant) >= min(target_n, 2):
+                deduped = relevant
+
+        # Rank by total commissionRate desc -> estimated_commission desc -> sales desc
+        deduped.sort(
+            key=lambda x: (
+                _to_float(x.get("commissionRate")),
+                _to_float(x.get("estimated_commission") or x.get("commission")),
+                _to_int(x.get("sales")),
+            ),
+            reverse=True,
+        )
+
+        # Prefer distinct shops first, then fill remaining slots if needed
+        picked: list[dict[str, Any]] = []
+        seen_shops: set[str] = set()
+        overflow: list[dict[str, Any]] = []
+        for item in deduped:
+            sid = str(item.get("shopId") or item.get("shop_id") or "").strip()
+            if sid and sid in seen_shops:
+                overflow.append(item)
+                continue
+            if sid:
+                seen_shops.add(sid)
+            picked.append(item)
+            if len(picked) >= target_n:
+                break
+
+        if len(picked) < target_n:
+            for item in overflow:
+                picked.append(item)
+                if len(picked) >= target_n:
+                    break
+
+        return picked[:target_n] if picked else [product]
 
     async def search_multi_keywords(
         self,

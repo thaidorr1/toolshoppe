@@ -8,33 +8,26 @@ import io
 import re
 import time
 import traceback
-import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, Field
 
 from backend.config import settings
 from backend.services.ai_extractor import MissingGeminiAPIKeyError, extract_keywords
-from backend.services.auto_publisher import auto_publisher
-from backend.services.extension_bridge import extension_bridge
+from backend.services.extension_bridge import extension_bridge, sanitize_bridge_token
 from backend.services.shopee_client import (
     ShopeeNotLoggedInError,
     sanitize_session_id,
     shopee_client,
-)
-from backend.services.video_generator import (
-    ALLOWED_VOICES,
-    DEFAULT_VOICE,
-    discover_product_media,
-    ensure_video_tmp_dir,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -49,8 +42,8 @@ _LAST_LIVE_SEARCH_AT: dict[str, float] = {}
 
 app = FastAPI(
     title="Shopee High-Commission Finder",
-    description="Tìm kiếm sản phẩm hoa hồng cao trên Shopee Affiliate bằng ảnh, URL hoặc tên sản phẩm (curl_cffi + Cookie).",
-    version="3.0.0",
+    description="Tìm kiếm sản phẩm hoa hồng cao trên Shopee Affiliate bằng ảnh, URL hoặc tên sản phẩm và xuất Excel đa link.",
+    version="4.0.0",
 )
 
 app.add_middleware(
@@ -88,68 +81,27 @@ class ExportExcelRequest(BaseModel):
     sub_id: str = ""
 
 
-class BridgePublishResultRequest(BaseModel):
-    task_id: str = Field(..., min_length=1)
-    status: str = "published"
-    post_url: str | None = None
-    error: str | None = None
-    details: Any = None
-
-
-class BatchGenerateVideosRequest(BaseModel):
+class ExportCartExcelRequest(BaseModel):
     products: list[dict[str, Any]] = Field(default_factory=list)
+    links_per_product: int = Field(default=5, ge=1, le=50)
+    link_mode: str = "top_shops"  # top_shops | multi_subid
+    download_format: str = "single_xlsx"  # single_xlsx | zip_per_product
     sub_id: str = ""
-    voice: str = DEFAULT_VOICE
-    platforms: list[str] = Field(default_factory=lambda: ["tiktok"])
-    publish_mode: str = "auto"  # auto | zip_only
-    delay_min_minutes: float = 3.0
-    delay_max_minutes: float = 5.0
-    manual_confirm: bool = False
-    tiktok_access_token: str = ""
-    tiktok_post_mode: str = "DIRECT_POST"
-    target_duration_seconds: float = 30.0
-    include_bgm: bool = True
-    prefer_review_videos: bool = True
-    content_angle: str = "auto_rotate"
-    sibling_products: list[dict[str, Any]] = Field(default_factory=list)
-    user_clip_ids: list[str] = Field(default_factory=list)
-    auto_start_publish: bool = False
-
-
-class DiscoverMediaRequest(BaseModel):
-    products: list[dict[str, Any]] = Field(default_factory=list)
-    sibling_products: list[dict[str, Any]] = Field(default_factory=list)
-    max_shops: int = 5
-
-
-class UpdatePublishJobRequest(BaseModel):
-    caption: str | None = None
-    pinned_comment: str | None = None
-    voiceover_script: str | None = None
-    platforms: list[str] | None = None
-    schedule_time: str | None = None
-    delay_minutes: float | None = None
-    manual_confirm: bool | None = None
-    tiktok_post_mode: str | None = None
-
-
-class StartBatchPublishRequest(BaseModel):
-    job_ids: list[str] | None = None
-    delay_min_minutes: float | None = None
-    delay_max_minutes: float | None = None
-
-
-class DownloadVideosZipRequest(BaseModel):
-    job_ids: list[str] = Field(default_factory=list)
-
-
-@app.on_event("startup")
-async def _on_startup() -> None:
-    auto_publisher.start_background_maintenance()
 
 
 def _get_session_id(request: Request) -> str:
     return sanitize_session_id(request.headers.get("X-Session-ID"))
+
+
+def _get_bridge_token(request: Request, explicit_token: str | None = None) -> str:
+    """Resolve isolated multi-user Bridge Session Token from X-Bridge-Token header (or query), fallback 'default'."""
+    raw = (
+        explicit_token
+        or request.headers.get("X-Bridge-Token")
+        or request.query_params.get("token")
+        or ""
+    )
+    return sanitize_bridge_token(raw)
 
 
 def _get_client_ip(request: Request) -> str:
@@ -260,18 +212,18 @@ def _set_cached_extraction(cache_key: str, payload: dict[str, Any]) -> None:
 
 @app.get("/api/health")
 async def health_check(request: Request) -> dict[str, Any]:
-    """Return backend health status, Cookie readiness, and Chrome Extension bridge status."""
+    """Return backend health status, Cookie readiness, and isolated Chrome Extension bridge status."""
     session_id = _get_session_id(request)
+    bridge_token = _get_bridge_token(request)
     session_info = shopee_client.get_session_status(session_id)
-    bridge_status = extension_bridge.get_status()
+    bridge_status = extension_bridge.get_status(token=bridge_token)
     return {
         "status": "ok",
         "mock_mode": settings.MOCK_MODE,
         "use_open_api": settings.use_open_api,
         "bridge_connected": bool(bridge_status.get("connected")),
-        "bridge_publish_connected": bool(bridge_status.get("publish_connected")),
-        "tiktok_api_configured": bool(settings.TIKTOK_ACCESS_TOKEN.strip()),
-        "available_voices": ALLOWED_VOICES,
+        "bridge_token": bridge_status.get("token", bridge_token),
+        "bridge_last_seen_seconds": bridge_status.get("last_seen_seconds"),
         "session_id": session_info.get("session_id"),
         "has_own_cookie": bool(session_info.get("has_own_cookie")),
         "has_host_cookie": bool(session_info.get("has_host_cookie")),
@@ -285,53 +237,32 @@ async def health_check(request: Request) -> dict[str, Any]:
 
 @app.get("/api/bridge/poll")
 async def bridge_poll(request: Request) -> dict[str, Any]:
-    """Long-poll endpoint called by the Chrome Extension to fetch queued search tasks."""
+    """Long-poll endpoint called by the Chrome Extension to fetch queued tasks for its Session Token."""
     _verify_bridge_secret(request)
-    task = await extension_bridge.poll_next_task(timeout=10.0)
-    return {"task": task}
+    bridge_token = _get_bridge_token(request)
+    task = await extension_bridge.poll_next_task(token=bridge_token, timeout=10.0)
+    return {"task": task, "token": bridge_token}
 
 
 @app.post("/api/bridge/result")
 async def bridge_result(payload: BridgeResultRequest, request: Request) -> dict[str, Any]:
-    """Receive search JSON results or errors back from the Chrome Extension."""
+    """Receive JSON results or errors back from the Chrome Extension for its Session Token."""
     _verify_bridge_secret(request)
+    bridge_token = _get_bridge_token(request)
     matched = extension_bridge.submit_result(
         task_id=payload.task_id,
         results=payload.results,
         error=payload.error,
+        token=bridge_token,
     )
-    return {"status": "ok", "matched": matched}
+    return {"status": "ok", "matched": matched, "token": bridge_token}
 
 
 @app.get("/api/bridge/status")
-async def bridge_status() -> dict[str, Any]:
-    """Return current Chrome Extension connection status."""
-    return extension_bridge.get_status()
-
-
-@app.get("/api/bridge/publish_poll")
-async def bridge_publish_poll(request: Request) -> dict[str, Any]:
-    """Long-poll endpoint called by Chrome Extension to fetch queued video publish tasks."""
-    _verify_bridge_secret(request)
-    task = await extension_bridge.poll_next_publish_task(timeout=10.0)
-    return {"task": task}
-
-
-@app.post("/api/bridge/publish_result")
-async def bridge_publish_result(
-    payload: BridgePublishResultRequest,
-    request: Request,
-) -> dict[str, Any]:
-    """Receive video upload/publish results or errors back from the Chrome Extension."""
-    _verify_bridge_secret(request)
-    matched = extension_bridge.submit_publish_result(
-        task_id=payload.task_id,
-        status=payload.status,
-        post_url=payload.post_url,
-        error=payload.error,
-        details=payload.details,
-    )
-    return {"status": "ok", "matched": matched}
+async def bridge_status(request: Request) -> dict[str, Any]:
+    """Return current Chrome Extension connection status for the caller's Session Token."""
+    bridge_token = _get_bridge_token(request)
+    return extension_bridge.get_status(token=bridge_token)
 
 
 @app.post("/api/session/cookies")
@@ -375,6 +306,7 @@ async def search_high_commission(
 ) -> dict[str, Any]:
     """Extract Shopee search keywords from image/URL/text and find highest-commission offers."""
     session_id = _get_session_id(request)
+    bridge_token = _get_bridge_token(request)
     started_at = time.monotonic()
     image_bytes: bytes | None = None
     mime_type: str | None = None
@@ -467,6 +399,7 @@ async def search_high_commission(
                 missing_keywords,
                 limit_per_keyword=50,
                 session_id=session_id,
+                bridge_token=bridge_token,
             )
             for kw in missing_keywords:
                 items = grouped.get(kw, [])
@@ -521,6 +454,7 @@ async def create_short_link(payload: ShortLinkRequest, request: Request) -> dict
         raise HTTPException(status_code=400, detail="origin_url không được để trống.")
 
     session_id = _get_session_id(request)
+    bridge_token = _get_bridge_token(request)
     sub_ids = [payload.sub_id.strip()] if payload.sub_id and payload.sub_id.strip() else None
 
     try:
@@ -528,6 +462,7 @@ async def create_short_link(payload: ShortLinkRequest, request: Request) -> dict
             origin_url=payload.origin_url,
             sub_ids=sub_ids,
             session_id=session_id,
+            bridge_token=bridge_token,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -543,9 +478,6 @@ async def create_short_link(payload: ShortLinkRequest, request: Request) -> dict
         "short_link": short_link,
         "mock_mode": settings.MOCK_MODE,
     }
-
-
-from openpyxl.utils import get_column_letter
 
 
 def _sort_products_for_excel(products: list[dict[str, Any]], sort_by: str) -> list[dict[str, Any]]:
@@ -580,8 +512,36 @@ def _sort_products_for_excel(products: list[dict[str, Any]], sort_by: str) -> li
         return sorted(products, key=lambda x: (_price(x), _rate(x)), reverse=True)
     if mode == "sales_desc":
         return sorted(products, key=lambda x: (_sales(x), _rate(x)), reverse=True)
-    # Default: commission_rate_desc
     return sorted(products, key=lambda x: (_rate(x), _est(x), _sales(x)), reverse=True)
+
+
+def _is_shopee_shortlink(url: str) -> bool:
+    lowered = (url or "").strip().lower()
+    return lowered.startswith("https://s.shopee.vn/") or lowered.startswith("http://s.shopee.vn/")
+
+
+def _to_clean_shopee_product_url(item: dict[str, Any]) -> str:
+    """Normalize any Shopee URL to the shortest clean form: https://shopee.vn/product/{shopId}/{itemId}."""
+    shop_id = str(item.get("shopId") or item.get("shop_id") or "").strip()
+    item_id = str(item.get("itemId") or item.get("item_id") or "").strip()
+    if shop_id.isdigit() and item_id.isdigit():
+        return f"https://shopee.vn/product/{shop_id}/{item_id}"
+
+    for field_name in ("originUrl", "offerLink", "productLink"):
+        raw_link = str(item.get(field_name) or "").strip()
+        if not raw_link:
+            continue
+        if _is_shopee_shortlink(raw_link):
+            return raw_link
+        m_prod = re.search(r"/product/(\d+)/(\d+)", raw_link)
+        if m_prod:
+            return f"https://shopee.vn/product/{m_prod.group(1)}/{m_prod.group(2)}"
+        m_dash = re.search(r"-i\.(\d+)\.(\d+)", raw_link)
+        if m_dash:
+            return f"https://shopee.vn/product/{m_dash.group(1)}/{m_dash.group(2)}"
+
+    raw_fallback = str(item.get("originUrl") or item.get("offerLink") or "").strip()
+    return raw_fallback.split("?")[0] if raw_fallback else ""
 
 
 def _build_top6_excel_bytes(
@@ -594,7 +554,6 @@ def _build_top6_excel_bytes(
     """Create openpyxl .xlsx workbook: either 2 sheets ('Tong_Hop' + 'Chi_Tiet') or 'Chi_Tiet' only."""
     wb = Workbook()
 
-    # Shared styles
     header_fill = PatternFill(start_color="EE4D2D", end_color="EE4D2D", fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     bold_font = Font(name="Calibri", size=11, bold=True, color="1E293B")
@@ -607,7 +566,6 @@ def _build_top6_excel_bytes(
     total_links = max(1, len(shortlinks))
 
     if mode != "detail_only":
-        # Sheet 1: Tong_Hop (1 single summary row with N dynamic columns Link 1 .. Link N)
         ws1 = wb.active
         ws1.title = "Tong_Hop"
         first_link_label = "Link 1 (Cao nhất)" if sort_by in ("commission_rate_desc", "estimated_commission_desc") else "Link 1"
@@ -653,7 +611,6 @@ def _build_top6_excel_bytes(
         ws2 = wb.active
         ws2.title = "Chi_Tiet"
 
-    # Sheet Chi_Tiet: detailed table for all N selected products
     detail_headers = [
         "Top",
         "Tên sản phẩm",
@@ -704,7 +661,7 @@ def _build_top6_excel_bytes(
                     c.alignment = Alignment(horizontal="center", vertical="center")
                 elif col_idx in (4, 5):
                     c.alignment = Alignment(horizontal="right", vertical="center")
-                    c.number_format = '#,##0"đ"'
+                    c.number_format = '#,##0 ₫'
                 elif col_idx == 6:
                     c.alignment = Alignment(horizontal="right", vertical="center")
                     c.number_format = "#,##0"
@@ -729,39 +686,229 @@ def _build_top6_excel_bytes(
     return buf.getvalue()
 
 
-def _is_shopee_shortlink(url: str) -> bool:
-    lowered = (url or "").strip().lower()
-    return lowered.startswith("https://s.shopee.vn/") or lowered.startswith("http://s.shopee.vn/")
+def _build_grouped_cart_excel_bytes(
+    groups: list[dict[str, Any]],
+    sheet_title: str = "Danh_Sach_Affiliate",
+) -> bytes:
+    """Build a single-sheet openpyxl workbook with sequential product group banners and child link rows."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = sheet_title[:31]
 
+    headers = [
+        "STT",
+        "Tên Shop",
+        "Loại Shop",
+        "Tên sản phẩm tại Shop",
+        "Giá bán (VNĐ)",
+        "% Hoa hồng Shopee",
+        "% Hoa hồng Xtra",
+        "Tổng % Hoa hồng",
+        "Hoa hồng ước tính/đơn (VNĐ)",
+        "Lượt bán",
+        "Link Affiliate Rút Gọn (s.shopee.vn)",
+        "Link Gốc Sản Phẩm",
+    ]
+    num_cols = len(headers)
 
-def _to_clean_shopee_product_url(item: dict[str, Any]) -> str:
-    """Normalize any Shopee URL to the shortest clean form: https://shopee.vn/product/{shopId}/{itemId}."""
-    shop_id = str(item.get("shopId") or item.get("shop_id") or "").strip()
-    item_id = str(item.get("itemId") or item.get("item_id") or "").strip()
-    if shop_id.isdigit() and item_id.isdigit():
-        return f"https://shopee.vn/product/{shop_id}/{item_id}"
+    header_fill = PatternFill(start_color="EE4D2D", end_color="EE4D2D", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
 
-    for field_name in ("originUrl", "offerLink", "productLink"):
-        raw_link = str(item.get(field_name) or "").strip()
-        if not raw_link:
-            continue
-        if _is_shopee_shortlink(raw_link):
-            return raw_link
-        m_prod = re.search(r"/product/(\d+)/(\d+)", raw_link)
-        if m_prod:
-            return f"https://shopee.vn/product/{m_prod.group(1)}/{m_prod.group(2)}"
-        m_dash = re.search(r"-i\.(\d+)\.(\d+)", raw_link)
-        if m_dash:
-            return f"https://shopee.vn/product/{m_dash.group(1)}/{m_dash.group(2)}"
+    banner_fills = (
+        PatternFill(start_color="FED7AA", end_color="FED7AA", fill_type="solid"),  # Warm light orange
+        PatternFill(start_color="BAE6FD", end_color="BAE6FD", fill_type="solid"),  # Soft sky blue
+    )
+    banner_fonts = (
+        Font(name="Calibri", size=12, bold=True, color="7C2D12"),
+        Font(name="Calibri", size=12, bold=True, color="0C4A6E"),
+    )
 
-    raw_fallback = str(item.get("originUrl") or item.get("offerLink") or "").strip()
-    return raw_fallback.split("?")[0] if raw_fallback else ""
+    regular_font = Font(name="Calibri", size=11, color="1E293B")
+    total_rate_font = Font(name="Calibri", size=11, bold=True, color="C2410C")
+    total_rate_fill = PatternFill(start_color="FFF7ED", end_color="FFF7ED", fill_type="solid")
+    est_comm_font = Font(name="Calibri", size=11, bold=True, color="047857")
+    link_font = Font(name="Calibri", size=11, color="0369A1", underline="single")
+    warn_font = Font(name="Calibri", size=10, italic=True, color="B45309")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    med_orange = Side(border_style="medium", color="EA580C")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    banner_border = Border(left=med_orange, right=thin_side, top=thin_side, bottom=thin_side)
+
+    # Row 1: Column Headers
+    ws.append(headers)
+    ws.row_dimensions[1].height = 30
+    for col_idx in range(1, num_cols + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = cell_border
+
+    ws.freeze_panes = "A2"
+
+    # Track max text lengths for auto column width
+    max_widths = [len(h) + 3 for h in headers]
+    current_row = 2
+
+    for group_idx, group in enumerate(groups, start=1):
+        origin_name = str(group.get("origin_name") or f"Sản phẩm {group_idx}").strip()
+        rows: list[dict[str, Any]] = group.get("rows") or []
+        banner_text = f"SẢN PHẨM {group_idx}: {origin_name} — Tìm thấy {len(rows)} link hoa hồng cao"
+
+        # Group Banner Row (write value BEFORE merge so all Excel viewers render crisp dark bold text)
+        b_fill = banner_fills[(group_idx - 1) % len(banner_fills)]
+        b_font = banner_fonts[(group_idx - 1) % len(banner_fonts)]
+        ws.row_dimensions[current_row].height = 30
+        ws.cell(row=current_row, column=1, value=banner_text)
+        ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=num_cols)
+        for col_idx in range(1, num_cols + 1):
+            bc = ws.cell(row=current_row, column=col_idx)
+            bc.fill = b_fill
+            bc.font = b_font
+            bc.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            bc.border = banner_border
+        current_row += 1
+
+        # Child link rows
+        for item_idx, row_item in enumerate(rows, start=1):
+            shop_name = str(row_item.get("shopName") or "Shopee Seller").strip()
+            shop_type = str(row_item.get("shopType") or "Shop thường").strip()
+            prod_name = str(row_item.get("productName") or origin_name).strip()
+            sub_label = str(row_item.get("_sub_id_label") or "").strip()
+            if sub_label:
+                shop_name = f"{shop_name} [{sub_label}]"
+
+            price_val = int(round(float(row_item.get("priceMin") or row_item.get("price") or 0)))
+            shopee_rate = round(float(row_item.get("shopeeCommissionRate") or 0.0), 2)
+            xtra_rate = round(float(row_item.get("sellerCommissionRate") or 0.0), 2)
+            total_rate = round(float(row_item.get("commissionRate") or (shopee_rate + xtra_rate)), 2)
+            est_comm = int(
+                round(
+                    float(
+                        row_item.get("estimated_commission")
+                        or row_item.get("commission")
+                        or (price_val * total_rate / 100.0)
+                    )
+                )
+            )
+            sales_val = int(row_item.get("sales") or 0)
+            aff_link = str(row_item.get("_aff_short_link") or "").strip()
+            origin_url = str(row_item.get("_origin_url") or _to_clean_shopee_product_url(row_item)).strip()
+            has_valid_shortlink = _is_shopee_shortlink(aff_link)
+            col_k_value = (
+                aff_link
+                if has_valid_shortlink
+                else "⚠️ Chưa rút gọn được (Bật Extension Bridge hoặc nạp Cookie)"
+            )
+
+            row_vals = [
+                item_idx,
+                shop_name,
+                shop_type,
+                prod_name,
+                price_val,
+                f"{shopee_rate}%",
+                f"{xtra_rate}%",
+                f"{total_rate}%",
+                est_comm,
+                sales_val,
+                col_k_value,
+                origin_url,
+            ]
+
+            ws.row_dimensions[current_row].height = 24
+            is_even = item_idx % 2 == 0
+            for col_idx, val in enumerate(row_vals, start=1):
+                c = ws.cell(row=current_row, column=col_idx, value=val)
+                c.border = cell_border
+                if is_even and col_idx != 8:
+                    c.fill = zebra_fill
+
+                if col_idx == 1:
+                    c.font = regular_font
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_idx in (2, 4):
+                    c.font = regular_font
+                    c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                elif col_idx in (3, 6, 7):
+                    c.font = regular_font
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_idx == 8:
+                    c.font = total_rate_font
+                    c.fill = total_rate_fill
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_idx == 5:
+                    c.font = regular_font
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    c.number_format = "#,##0 ₫"
+                elif col_idx == 9:
+                    c.font = est_comm_font
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    c.number_format = "#,##0 ₫"
+                elif col_idx == 10:
+                    c.font = regular_font
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    c.number_format = "#,##0"
+                elif col_idx == 11:
+                    url_str = str(val or "").strip()
+                    c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=False)
+                    if has_valid_shortlink:
+                        c.hyperlink = url_str
+                        c.font = link_font
+                    else:
+                        c.font = warn_font
+                elif col_idx == 12:
+                    url_str = str(val or "").strip()
+                    c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=False)
+                    if url_str.startswith(("http://", "https://")):
+                        c.hyperlink = url_str
+                        c.font = link_font
+                    else:
+                        c.font = regular_font
+
+                text_len = len(str(val or ""))
+                if text_len + 3 > max_widths[col_idx - 1]:
+                    max_widths[col_idx - 1] = text_len + 3
+
+            current_row += 1
+
+        # 1 blank separator row between product groups
+        if group_idx < len(groups):
+            ws.row_dimensions[current_row].height = 14
+            current_row += 1
+
+    # Auto-fit column widths with clean min/max bounds
+    bounds = [
+        (7, 9),    # A: STT
+        (18, 30),  # B: Tên Shop
+        (13, 18),  # C: Loại Shop
+        (36, 52),  # D: Tên sản phẩm tại Shop
+        (15, 20),  # E: Giá bán (VNĐ)
+        (14, 18),  # F: % Hoa hồng Shopee
+        (14, 18),  # G: % Hoa hồng Xtra
+        (16, 20),  # H: Tổng % Hoa hồng
+        (20, 26),  # I: Hoa hồng ước tính/đơn (VNĐ)
+        (12, 16),  # J: Lượt bán
+        (34, 46),  # K: Link Affiliate Rút Gọn
+        (36, 48),  # L: Link Gốc Sản Phẩm
+    ]
+    for col_idx, (min_w, max_w) in enumerate(bounds, start=1):
+        target_w = max(min_w, min(max_w, max_widths[col_idx - 1]))
+        ws.column_dimensions[get_column_letter(col_idx)].width = target_w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
 
 
 @app.post("/api/export-excel")
 async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> StreamingResponse:
     """Sort & slice products per user options, resolve short links (s.shopee.vn or clean URL), and export .xlsx."""
     session_id = _get_session_id(request)
+    bridge_token = _get_bridge_token(request)
     if not payload.products:
         raise HTTPException(status_code=400, detail="Danh sách sản phẩm trống, không thể xuất Excel.")
 
@@ -777,13 +924,14 @@ async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> St
     else:
         selected_products = sorted_products[: max(1, min(int(raw_limit), len(sorted_products)))]
 
-    # Start with clean shortest product URLs as guaranteed fallback
     clean_urls = [_to_clean_shopee_product_url(item) for item in selected_products]
     resolved_links = list(clean_urls)
 
     session_info = shopee_client.get_session_status(session_id)
     can_shorten = (
         bool(session_info.get("has_own_cookie"))
+        or bool(session_info.get("has_host_cookie"))
+        or extension_bridge.is_connected(bridge_token)
         or settings.use_open_api
         or settings.MOCK_MODE
     )
@@ -805,12 +953,12 @@ async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> St
                     urls_to_convert,
                     sub_id=(payload.sub_id or "").strip(),
                     session_id=session_id,
+                    bridge_token=bridge_token,
                 )
                 for pos, short_url in zip(convert_indices, converted):
                     if _is_shopee_shortlink(short_url):
                         resolved_links[pos] = short_url
             except Exception as exc:
-                # Never block export: gracefully fall back to clean short product URLs
                 print(
                     f"[SHOPEE_DEBUG] export_excel shortlink fallback to clean URLs (session={session_id}): {exc}",
                     flush=True,
@@ -834,230 +982,130 @@ async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> St
     )
 
 
-@app.post("/api/videos/batch-generate")
-async def batch_generate_videos(
-    payload: BatchGenerateVideosRequest,
-    request: Request,
-) -> dict[str, Any]:
-    """Queue batch Affiliate video generation (Gemini copy + Edge-TTS + Pillow + FFmpeg)."""
+@app.post("/api/export-cart-excel")
+async def export_cart_excel(payload: ExportCartExcelRequest, request: Request) -> StreamingResponse:
+    """Export grouped multi-link Excel (.xlsx 1 sheet or .zip of per-product .xlsx files) from Cart."""
+    session_id = _get_session_id(request)
+    bridge_token = _get_bridge_token(request)
     if not payload.products:
-        raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 sản phẩm để tạo video.")
-    if len(payload.products) > 30:
-        raise HTTPException(status_code=400, detail="Mỗi đợt tạo tối đa 30 video để đảm bảo ổn định.")
+        raise HTTPException(status_code=400, detail="Giỏ sản phẩm đang trống, không thể xuất Excel.")
 
-    session_id = _get_session_id(request)
-    jobs = await auto_publisher.create_batch_jobs(
-        products=payload.products,
-        session_id=session_id,
-        sub_id=payload.sub_id,
-        voice=payload.voice,
-        platforms=payload.platforms,
-        publish_mode=payload.publish_mode,
-        delay_min_minutes=payload.delay_min_minutes,
-        delay_max_minutes=payload.delay_max_minutes,
-        manual_confirm=payload.manual_confirm,
-        tiktok_access_token=payload.tiktok_access_token,
-        tiktok_post_mode=payload.tiktok_post_mode,
-        target_duration_seconds=payload.target_duration_seconds,
-        include_bgm=payload.include_bgm,
-        prefer_review_videos=payload.prefer_review_videos,
-        content_angle=payload.content_angle,
-        sibling_products=payload.sibling_products,
-        user_clip_ids=payload.user_clip_ids,
-        auto_start_publish=payload.auto_start_publish,
-    )
-    return {"status": "ok", "count": len(jobs), "jobs": jobs}
+    links_per_product = max(1, min(50, int(payload.links_per_product or 5)))
+    link_mode = (payload.link_mode or "top_shops").strip().lower()
+    if link_mode not in ("top_shops", "multi_subid"):
+        link_mode = "top_shops"
+    download_format = (payload.download_format or "single_xlsx").strip().lower()
+    if download_format not in ("single_xlsx", "zip_per_product"):
+        download_format = "single_xlsx"
+    base_sub_id = (payload.sub_id or "").strip()
 
-
-@app.post("/api/videos/discover-media")
-async def discover_videos_media(
-    payload: DiscoverMediaRequest,
-    request: Request,
-) -> dict[str, Any]:
-    """Cross-shop discovery: inspect real review clips, segments, buyer comments & photos for Video Studio cart."""
-    session_id = _get_session_id(request)
-    items = (payload.products or [])[:20]
-    siblings = payload.sibling_products or []
-    max_shops = max(1, min(8, int(payload.max_shops or 5)))
-
-    async def _one(prod: dict[str, Any]) -> dict[str, Any]:
-        info = await discover_product_media(
-            prod,
-            session_id=session_id,
-            sibling_products=siblings,
-            max_shops=max_shops,
-        )
-        return {
-            "itemId": str(prod.get("itemId") or prod.get("item_id") or ""),
-            "shopId": str(prod.get("shopId") or prod.get("shop_id") or ""),
-            "total_videos": info["total_videos"],
-            "total_images": info["total_images"],
-            "estimated_real_segments": info.get("estimated_real_segments", info["total_videos"] * 2),
-            "shops_scanned": info.get("shops_scanned", 1),
-            "review_videos_count": len(info["review_videos"]),
-            "review_images_count": len(info["review_images"]),
-            "review_comments_count": len(info.get("review_comments") or []),
-        }
-
-    results = await asyncio.gather(*(_one(p) for p in items))
-    return {"status": "ok", "media": results}
-
-
-@app.post("/api/videos/upload-clip")
-async def upload_user_review_clip(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Allow KOLs to upload their own real product review .mp4 clip (max 25MB) for AI editing."""
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="File video tải lên rỗng.")
-    if len(raw_bytes) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Mỗi clip tải lên tối đa 25MB để đảm bảo tốc độ dựng.")
-
-    clip_id = f"uclip_{uuid.uuid4().hex[:12]}"
-    out_path = ensure_video_tmp_dir() / f"{clip_id}.mp4"
-    out_path.write_bytes(raw_bytes)
-    return {
-        "status": "ok",
-        "clip_id": clip_id,
-        "filename": file.filename or f"{clip_id}.mp4",
-        "size_bytes": len(raw_bytes),
-    }
-
-
-@app.get("/api/videos/{job_id}.mp4")
-async def serve_generated_video(job_id: str) -> FileResponse:
-    """Serve a generated 1080x1920 Affiliate MP4 video for preview or Chrome Extension download."""
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", job_id):
-        raise HTTPException(status_code=400, detail="job_id không hợp lệ.")
-    video_file = (ensure_video_tmp_dir() / f"{job_id}.mp4").resolve()
-    if not video_file.exists() or not video_file.is_file():
-        raise HTTPException(
-            status_code=404,
-            detail="Không tìm thấy file video (có thể chưa dựng xong hoặc đã tự động dọn dẹp sau 2 giờ).",
-        )
-    return FileResponse(
-        path=str(video_file),
-        media_type="video/mp4",
-        filename=f"{job_id}.mp4",
+    session_info = shopee_client.get_session_status(session_id)
+    can_shorten = (
+        bool(session_info.get("has_own_cookie"))
+        or bool(session_info.get("has_host_cookie"))
+        or extension_bridge.is_connected(bridge_token)
+        or settings.use_open_api
+        or settings.MOCK_MODE
     )
 
+    groups: list[dict[str, Any]] = []
 
-@app.post("/api/videos/download-zip")
-async def download_videos_zip(payload: DownloadVideosZipRequest) -> StreamingResponse:
-    """Bundle generated MP4 videos + captions/pinned comments text file into a single .zip."""
-    all_jobs = auto_publisher.list_jobs()
-    requested = set(payload.job_ids or [])
-    selected = [
-        j for j in all_jobs
-        if (not requested or j["job_id"] in requested)
-        and j.get("video_path")
-        and Path(j["video_path"]).exists()
-    ]
-    if not selected:
-        raise HTTPException(
-            status_code=400,
-            detail="Không có video nào sẵn sàng để đóng gói tải về (.zip).",
-        )
+    for prod_idx, prod in enumerate(payload.products, start=1):
+        origin_name = str(prod.get("productName") or f"Sản phẩm {prod_idx}").strip()
+        group_rows: list[dict[str, Any]] = []
 
-    buf = io.BytesIO()
-    manifest_lines: list[str] = []
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
-        for idx, job in enumerate(selected, start=1):
-            vid_path = Path(job["video_path"])
-            prod_name = str((job.get("product_info") or {}).get("productName") or job["job_id"])
-            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", prod_name)[:36].strip("_") or job["job_id"]
-            arc_name = f"{idx:02d}_{slug}_{job['job_id']}.mp4"
-            zf.write(vid_path, arcname=arc_name)
-
-            manifest_lines.extend(
-                [
-                    f"=== {idx:02d}. {prod_name} ===",
-                    f"File Video: {arc_name}",
-                    f"Link Affiliate: {job.get('affiliate_link', '')}",
-                    f"Caption + Hashtag:\n{job.get('caption', '')}",
-                    f"Bình luận ghim:\n{job.get('pinned_comment', '')}",
-                    f"Kịch bản Voiceover:\n{job.get('voiceover_script', '')}",
-                    "-" * 50,
-                    "",
-                ]
+        if link_mode == "multi_subid":
+            origin_url = _to_clean_shopee_product_url(prod)
+            for link_idx in range(1, links_per_product + 1):
+                sub_tag = f"{base_sub_id}_{link_idx}" if base_sub_id else f"sp{prod_idx}_link{link_idx}"
+                aff_link = ""
+                if can_shorten and origin_url:
+                    converted = await shopee_client.convert_to_affiliate_links(
+                        [origin_url],
+                        sub_id=sub_tag,
+                        session_id=session_id,
+                        retries=1,
+                        bridge_token=bridge_token,
+                    )
+                    if converted and _is_shopee_shortlink(converted[0]):
+                        aff_link = converted[0]
+                row_copy = dict(prod)
+                row_copy["_origin_url"] = origin_url
+                row_copy["_aff_short_link"] = aff_link
+                row_copy["_sub_id_label"] = f"SubID: {sub_tag}"
+                group_rows.append(row_copy)
+        else:
+            # Mode: top_shops — find top N highest-commission shops selling the same/similar product
+            top_shops = await shopee_client.find_top_commission_shops_for_product(
+                prod,
+                top_n=links_per_product,
+                session_id=session_id,
+                bridge_token=bridge_token,
             )
-        zf.writestr("noi_dung_caption_binh_luan_ghim.txt", "\n".join(manifest_lines).encode("utf-8"))
+            clean_urls = [_to_clean_shopee_product_url(s) for s in top_shops]
+            resolved_shortlinks = [""] * len(top_shops)
 
-    buf.seek(0)
-    filename = f"shopee_affiliate_videos_{len(selected)}.zip"
+            if can_shorten:
+                urls_to_convert: list[str] = []
+                convert_indices: list[int] = []
+                for idx, s_item in enumerate(top_shops):
+                    raw_offer = str(s_item.get("offerLink") or "").strip()
+                    if not base_sub_id and _is_shopee_shortlink(raw_offer):
+                        resolved_shortlinks[idx] = raw_offer
+                    elif clean_urls[idx]:
+                        urls_to_convert.append(clean_urls[idx])
+                        convert_indices.append(idx)
+
+                if urls_to_convert:
+                    converted = await shopee_client.convert_to_affiliate_links(
+                        urls_to_convert,
+                        sub_id=base_sub_id,
+                        session_id=session_id,
+                        retries=1,
+                        bridge_token=bridge_token,
+                    )
+                    for pos, short_url in zip(convert_indices, converted):
+                        if _is_shopee_shortlink(short_url):
+                            resolved_shortlinks[pos] = short_url
+
+            for idx, s_item in enumerate(top_shops):
+                row_copy = dict(s_item)
+                row_copy["_origin_url"] = clean_urls[idx]
+                row_copy["_aff_short_link"] = resolved_shortlinks[idx]
+                group_rows.append(row_copy)
+
+        groups.append(
+            {
+                "origin_name": origin_name,
+                "rows": group_rows,
+            }
+        )
+
+    if download_format == "zip_per_product":
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for idx, grp in enumerate(groups, start=1):
+                xlsx_one = _build_grouped_cart_excel_bytes(
+                    [grp],
+                    sheet_title=f"SP_{idx}",
+                )
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", grp["origin_name"])[:38].strip("_") or f"san_pham_{idx}"
+                zf.writestr(f"{idx:02d}_{slug}.xlsx", xlsx_one)
+        zip_buf.seek(0)
+        zip_filename = f"shopee_gio_hang_{len(groups)}sp_{links_per_product}link.zip"
+        return StreamingResponse(
+            zip_buf,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{zip_filename}"'},
+        )
+
+    xlsx_bytes = _build_grouped_cart_excel_bytes(groups, sheet_title="Gio_Hang_Affiliate")
+    xlsx_filename = f"shopee_gio_hang_{len(groups)}sp_{links_per_product}link.xlsx"
     return StreamingResponse(
-        buf,
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{xlsx_filename}"'},
     )
-
-
-@app.get("/api/publish/jobs")
-async def list_publish_jobs() -> dict[str, Any]:
-    """Return all video generation & publish jobs with live progress."""
-    return {
-        "jobs": auto_publisher.list_jobs(),
-        "bridge_status": extension_bridge.get_status(),
-    }
-
-
-@app.get("/api/publish/jobs/{job_id}")
-async def get_publish_job(job_id: str) -> dict[str, Any]:
-    job_data = auto_publisher.get_job_serialized(job_id)
-    if job_data is None:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
-    return {"job": job_data}
-
-
-@app.post("/api/publish/jobs/cleanup")
-async def cleanup_publish_jobs() -> dict[str, Any]:
-    """Remove failed or expired video jobs and clean temporary files older than 2 hours."""
-    removed = auto_publisher.cleanup_failed_or_expired_jobs()
-    return {
-        "status": "ok",
-        "removed": removed,
-        "jobs": auto_publisher.list_jobs(),
-    }
-
-
-@app.patch("/api/publish/jobs/{job_id}")
-async def update_publish_job(job_id: str, payload: UpdatePublishJobRequest) -> dict[str, Any]:
-    """Edit caption, pinned comment, platforms, schedule, or manual confirm before publishing."""
-    updated = auto_publisher.update_job(job_id, payload.model_dump(exclude_none=True))
-    if updated is None:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
-    return {"status": "ok", "job": updated.model_dump()}
-
-
-@app.delete("/api/publish/jobs/{job_id}")
-async def delete_publish_job(job_id: str) -> dict[str, Any]:
-    deleted = auto_publisher.delete_job(job_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
-    return {"status": "ok"}
-
-
-@app.post("/api/publish/start")
-async def start_batch_publish(payload: StartBatchPublishRequest) -> dict[str, Any]:
-    """Start sequential multi-channel publishing with safe randomized delays."""
-    result = await auto_publisher.start_batch_publish(
-        job_ids=payload.job_ids,
-        delay_min_minutes=payload.delay_min_minutes,
-        delay_max_minutes=payload.delay_max_minutes,
-    )
-    return {"status": "ok", **result}
-
-
-@app.post("/api/publish/jobs/{job_id}/publish-now")
-async def publish_job_now(job_id: str) -> dict[str, Any]:
-    """Immediately publish a single ready video job across its selected platforms."""
-    job = auto_publisher.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ video.")
-    try:
-        updated = await auto_publisher.publish_single_job(job_id)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"status": "ok", "job": updated}
 
 
 if FRONTEND_DIR.exists():

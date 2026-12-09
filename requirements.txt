@@ -7,7 +7,4 @@ beautifulsoup4
 google-genai
 pydantic-settings
 python-dotenv
-pillow
 openpyxl
-edge-tts
-imageio-ffmpeg

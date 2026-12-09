@@ -6,7 +6,7 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      width: 310px;
+      width: 330px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: #f8fafc;
       color: #0f172a;
@@ -19,8 +19,8 @@
       margin-bottom: 12px;
     }
     .logo {
-      width: 28px;
-      height: 28px;
+      width: 30px;
+      height: 30px;
       border-radius: 8px;
       background: linear-gradient(135deg, #f97316, #dc2626);
       color: #fff;
@@ -28,7 +28,8 @@
       align-items: center;
       justify-content: center;
       font-weight: 800;
-      font-size: 14px;
+      font-size: 15px;
+      flex-shrink: 0;
     }
     h1 {
       font-size: 14px;
@@ -50,7 +51,7 @@
       align-items: center;
       gap: 8px;
       font-size: 12.5px;
-      font-weight: 600;
+      font-weight: 700;
     }
     .dot {
       width: 10px;
@@ -72,16 +73,21 @@
       font-size: 11px;
       color: #64748b;
       word-break: break-all;
+      line-height: 1.35;
     }
     .field {
-      margin-bottom: 8px;
+      margin-bottom: 9px;
     }
     .field label {
       display: block;
       font-size: 11px;
-      font-weight: 600;
+      font-weight: 700;
       color: #334155;
-      margin-bottom: 3px;
+      margin-bottom: 4px;
+    }
+    .input-row {
+      display: flex;
+      gap: 6px;
     }
     .field input {
       width: 100%;
@@ -93,9 +99,70 @@
       background: #f8fafc;
       outline: none;
     }
+    .field input.token-input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-weight: 700;
+      color: #0f172a;
+      background: #fff7ed;
+      border-color: #fdba74;
+    }
     .field input:focus {
       border-color: #f97316;
       background: #ffffff;
+    }
+    .btn-inline {
+      flex-shrink: 0;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: #0f172a;
+      border-radius: 8px;
+      padding: 0 10px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-inline:hover {
+      background: #f1f5f9;
+      border-color: #f97316;
+      color: #ea580c;
+    }
+    .quick-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 9px;
+    }
+    .btn-quick {
+      border: 1px solid #e2e8f0;
+      background: #f1f5f9;
+      color: #334155;
+      border-radius: 8px;
+      padding: 6px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-quick:hover {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+    details.advanced {
+      margin-bottom: 9px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 6px 9px;
+      background: #f8fafc;
+    }
+    details.advanced summary {
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      color: #64748b;
+      user-select: none;
+    }
+    details.advanced .field {
+      margin-top: 7px;
+      margin-bottom: 2px;
     }
     .btn {
       width: 100%;
@@ -142,7 +209,7 @@
     <div class="logo">S</div>
     <div>
       <h1>Shopee Affiliate Bridge</h1>
-      <div class="subtitle">Cầu nối Local &amp; Render Cloud</div>
+      <div class="subtitle">Kết nối Đa Người Dùng Độc Lập (Session Token)</div>
     </div>
   </div>
 
@@ -151,28 +218,60 @@
       <span id="status-dot" class="dot"></span>
       <span id="status-text">Đang kiểm tra kết nối...</span>
     </div>
-    <div id="status-meta" class="meta">Server: http://127.0.0.1:8000</div>
+    <div id="status-meta" class="meta">Server: https://toolshoppe.onrender.com</div>
   </div>
 
   <div class="card">
     <div class="field">
-      <label for="input-server-url">Server URL (Local hoặc Render)</label>
+      <label for="input-bridge-token">Mã phiên riêng của bạn (Session Token)</label>
+      <div class="input-row">
+        <input
+          id="input-bridge-token"
+          class="token-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Dán mã user_xxxxxx từ giao diện web"
+        />
+        <button id="btn-paste-token" class="btn-inline" type="button" title="Dán nhanh từ Clipboard">
+          Dán
+        </button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="input-server-url">Server URL</label>
       <input
         id="input-server-url"
         type="url"
-        placeholder="https://ten-app.onrender.com"
+        placeholder="https://toolshoppe.onrender.com"
       />
     </div>
-    <div class="field">
-      <label for="input-bridge-secret">Bridge Secret (khớp BRIDGE_SECRET)</label>
-      <input
-        id="input-bridge-secret"
-        type="password"
-        placeholder="Để trống nếu không đặt mật khẩu"
-      />
+
+    <div class="quick-row">
+      <button id="btn-use-cloud" class="btn-quick" type="button">
+        Render Cloud
+      </button>
+      <button id="btn-use-local" class="btn-quick" type="button">
+        Local (127.0.0.1)
+      </button>
     </div>
+
+    <details class="advanced">
+      <summary>Cài đặt nâng cao (Mã kết nối Server)</summary>
+      <div class="field">
+        <label for="input-bridge-secret">Mã kết nối (Bridge Secret)</label>
+        <input
+          id="input-bridge-secret"
+          type="text"
+          autocomplete="off"
+          placeholder="thanhcong123@"
+        />
+      </div>
+    </details>
+
     <button id="btn-save-config" class="btn btn-save" type="button">
-      Lưu cấu hình
+      Lưu &amp; Kết nối ngay
     </button>
     <div id="save-msg" class="save-msg"></div>
   </div>
@@ -181,7 +280,7 @@
     Mở Shopee Affiliate Offer
   </button>
   <p class="note">
-    Giữ mở 1 tab <strong>affiliate.shopee.vn/offer/product_offer</strong> đã đăng nhập để cầu nối luôn sẵn sàng.
+    Copy <strong>Mã phiên riêng</strong> trên web dán vào đây, rồi giữ mở 1 tab <strong>affiliate.shopee.vn/offer/product_offer</strong> đã đăng nhập.
   </p>
 
   <script src="popup.js"></script>

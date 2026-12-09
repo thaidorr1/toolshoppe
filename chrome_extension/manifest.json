@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Shopee Affiliate Bridge & Auto Publisher",
-  "version": "1.2.0",
-  "description": "Cầu nối tìm kiếm sản phẩm hoa hồng cao Shopee Affiliate và tự động đăng video hàng loạt lên TikTok, Shopee Video, Facebook Reels.",
+  "name": "Shopee Affiliate Bridge",
+  "version": "2.0.0",
+  "description": "Cầu nối tìm kiếm sản phẩm hoa hồng cao Shopee Affiliate và xuất Excel đa link.",
   "permissions": [
     "scripting",
     "tabs",
@@ -12,10 +12,7 @@
     "http://127.0.0.1:8000/*",
     "http://localhost:8000/*",
     "https://*.onrender.com/*",
-    "https://affiliate.shopee.vn/*",
-    "https://creator.shopee.vn/*",
-    "https://www.tiktok.com/*",
-    "https://business.facebook.com/*"
+    "https://affiliate.shopee.vn/*"
   ],
   "background": {
     "service_worker": "background.js"
