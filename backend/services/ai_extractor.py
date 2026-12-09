@@ -19,8 +19,13 @@ from backend.services.input_parser import parse_url_metadata
 
 logger = logging.getLogger(__name__)
 
-MAX_GEMINI_RETRIES = 3
-RETRY_BACKOFF_SECONDS = (1.0, 2.0, 3.5)
+MAX_GEMINI_RETRIES = 2  # 1 initial attempt + max 1 retry
+RETRY_BACKOFF_SECONDS = (0.35,)
+GEMINI_TEXT_TIMEOUT_SECONDS = 3.5
+GEMINI_IMAGE_TIMEOUT_SECONDS = 12.0
+EXTRACTION_CACHE_TTL_SECONDS = 5 * 60.0  # 5 minutes
+
+_TEXT_EXPANSION_CACHE: dict[tuple[str, bool], tuple[float, KeywordExtractionResult]] = {}
 
 PROMO_SPAM_PATTERNS = [
     r"\[[^\]]*\]",
@@ -86,14 +91,18 @@ Trả về JSON đúng cấu trúc schema đã định nghĩa.
 """
 
 
-def _get_genai_client() -> genai.Client:
+def _get_genai_client(timeout_seconds: float = GEMINI_TEXT_TIMEOUT_SECONDS) -> genai.Client:
     api_key = settings.GEMINI_API_KEY.strip()
     if not api_key:
         raise MissingGeminiAPIKeyError(
             "Chưa cấu hình GEMINI_API_KEY trong file .env. "
             "Vui lòng thêm GEMINI_API_KEY=<your_api_key> vào file .env rồi thử lại."
         )
-    return genai.Client(api_key=api_key)
+    timeout_ms = max(1000, int(timeout_seconds * 1000))
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=timeout_ms),
+    )
 
 
 def _is_transient_gemini_error(exc: Exception) -> bool:
@@ -117,10 +126,15 @@ def _call_gemini_with_retry(
     client: genai.Client,
     contents: Any,
     config: types.GenerateContentConfig,
+    max_attempts: int = MAX_GEMINI_RETRIES,
+    deadline_seconds: float | None = None,
 ) -> Any:
-    """Call Gemini with up to 3 retries on transient 503 UNAVAILABLE / overloaded errors."""
+    """Call Gemini with short timeout and at most 1 retry on transient errors."""
     last_exc: Exception | None = None
-    for attempt in range(MAX_GEMINI_RETRIES):
+    started_at = time.monotonic()
+    for attempt in range(max(1, max_attempts)):
+        if deadline_seconds is not None and (time.monotonic() - started_at) >= deadline_seconds:
+            raise TimeoutError(f"Gemini exceeded {deadline_seconds:.1f}s timeout budget")
         try:
             return client.models.generate_content(
                 model=settings.GEMINI_MODEL,
@@ -129,12 +143,22 @@ def _call_gemini_with_retry(
             )
         except Exception as exc:
             last_exc = exc
-            if _is_transient_gemini_error(exc) and attempt < MAX_GEMINI_RETRIES - 1:
+            # On 503/overloaded or timeout during fast text expansion, fail fast to local fallback
+            if "503" in str(exc) or "UNAVAILABLE" in str(exc).upper() or "TIMEOUT" in str(exc).upper():
+                if attempt >= max_attempts - 1 or (
+                    deadline_seconds is not None and (time.monotonic() - started_at) >= deadline_seconds * 0.6
+                ):
+                    raise
+            if _is_transient_gemini_error(exc) and attempt < max_attempts - 1:
                 delay = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+                if deadline_seconds is not None:
+                    remaining = deadline_seconds - (time.monotonic() - started_at)
+                    if remaining <= delay + 0.5:
+                        raise
                 logger.warning(
-                    "Gemini API transient error (attempt %d/%d): %s. Retrying in %.1fs...",
+                    "Gemini API transient error (attempt %d/%d): %s. Retrying in %.2fs...",
                     attempt + 1,
-                    MAX_GEMINI_RETRIES,
+                    max_attempts,
                     exc,
                     delay,
                 )
@@ -306,11 +330,11 @@ def _regex_fallback_extract(raw_text: str, expand: bool = True) -> KeywordExtrac
 
 
 def extract_from_image(image_bytes: bytes, mime_type: str) -> KeywordExtractionResult:
-    """Analyze a product image with Gemini (with 3x retry) and return structured Shopee keywords."""
+    """Analyze a product image with Gemini (max 1 retry) and return structured Shopee keywords."""
     if not image_bytes:
         raise ValueError("Dữ liệu ảnh rỗng.")
 
-    client = _get_genai_client()
+    client = _get_genai_client(timeout_seconds=GEMINI_IMAGE_TIMEOUT_SECONDS)
     image_part = types.Part.from_bytes(
         data=image_bytes,
         mime_type=mime_type or "image/jpeg",
@@ -324,6 +348,8 @@ def extract_from_image(image_bytes: bytes, mime_type: str) -> KeywordExtractionR
             response_schema=KeywordExtractionResult,
             temperature=0.25,
         ),
+        max_attempts=MAX_GEMINI_RETRIES,
+        deadline_seconds=GEMINI_IMAGE_TIMEOUT_SECONDS,
     )
     result = _parse_structured_response(response)
     result.alternative_keywords = _clean_alternative_keywords(
@@ -333,7 +359,7 @@ def extract_from_image(image_bytes: bytes, mime_type: str) -> KeywordExtractionR
 
 
 def extract_from_text(raw_text: str, expand: bool = True) -> KeywordExtractionResult:
-    """Clean raw product text and optionally expand into 1 main + 3 broad Shopee keywords."""
+    """Clean raw product text and optionally expand with 3.5s timeout, 5-min cache, and 0ms local fallback."""
     cleaned_input = " ".join(raw_text.split()).strip()
     if not cleaned_input:
         raise ValueError("Tên sản phẩm hoặc mô tả đầu vào không được để trống.")
@@ -345,11 +371,21 @@ def extract_from_text(raw_text: str, expand: bool = True) -> KeywordExtractionRe
             alternative_keywords=[],
         )
 
+    cache_key = (cleaned_input.lower(), bool(expand))
+    cached_entry = _TEXT_EXPANSION_CACHE.get(cache_key)
+    if cached_entry is not None:
+        expires_at, cached_res = cached_entry
+        if time.monotonic() < expires_at:
+            return cached_res.model_copy(deep=True)
+        _TEXT_EXPANSION_CACHE.pop(cache_key, None)
+
     try:
-        client = _get_genai_client()
+        client = _get_genai_client(timeout_seconds=GEMINI_TEXT_TIMEOUT_SECONDS)
     except MissingGeminiAPIKeyError:
-        logger.warning("GEMINI_API_KEY missing; falling back to regex keyword extractor.")
-        return _regex_fallback_extract(cleaned_input, expand=expand)
+        logger.warning("GEMINI_API_KEY missing; falling back to local keyword extractor.")
+        res = _regex_fallback_extract(cleaned_input, expand=expand)
+        _TEXT_EXPANSION_CACHE[cache_key] = (time.monotonic() + EXTRACTION_CACHE_TTL_SECONDS, res)
+        return res
 
     prompt = TEXT_EXTRACTION_PROMPT_TEMPLATE.format(raw_text=cleaned_input)
 
@@ -362,6 +398,8 @@ def extract_from_text(raw_text: str, expand: bool = True) -> KeywordExtractionRe
                 response_schema=KeywordExtractionResult,
                 temperature=0.25,
             ),
+            max_attempts=MAX_GEMINI_RETRIES,
+            deadline_seconds=GEMINI_TEXT_TIMEOUT_SECONDS,
         )
         result = _parse_structured_response(response)
         result.alternative_keywords = _clean_alternative_keywords(
@@ -370,13 +408,16 @@ def extract_from_text(raw_text: str, expand: bool = True) -> KeywordExtractionRe
             max_count=2,
             raw_source=cleaned_input,
         )
+        _TEXT_EXPANSION_CACHE[cache_key] = (time.monotonic() + EXTRACTION_CACHE_TTL_SECONDS, result)
         return result
     except Exception as exc:
         logger.warning(
-            "Gemini text extraction failed after retries (%s); falling back to regex extractor.",
+            "Gemini text extraction failed/timed out (%s); instant local fallback.",
             exc,
         )
-        return _regex_fallback_extract(cleaned_input, expand=expand)
+        res = _regex_fallback_extract(cleaned_input, expand=expand)
+        _TEXT_EXPANSION_CACHE[cache_key] = (time.monotonic() + EXTRACTION_CACHE_TTL_SECONDS, res)
+        return res
 
 
 async def _download_image(image_url: str) -> tuple[bytes, str]:
@@ -415,7 +456,14 @@ async def extract_keywords(
         final_url = metadata.get("final_url") or url.strip()
 
         if raw_title:
-            result = await asyncio.to_thread(extract_from_text, raw_title, expand)
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(extract_from_text, raw_title, expand),
+                    timeout=GEMINI_TEXT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("extract_from_text(url_title) timed out after %.1fs; using local fallback.", GEMINI_TEXT_TIMEOUT_SECONDS)
+                result = _regex_fallback_extract(raw_title, expand=expand)
             return {
                 **result.model_dump(),
                 "source": "url_title",
@@ -445,7 +493,14 @@ async def extract_keywords(
         )
 
     if product_name and product_name.strip():
-        result = await asyncio.to_thread(extract_from_text, product_name, expand)
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(extract_from_text, product_name, expand),
+                timeout=GEMINI_TEXT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("extract_from_text(text) timed out after %.1fs; using local fallback.", GEMINI_TEXT_TIMEOUT_SECONDS)
+            result = _regex_fallback_extract(product_name, expand=expand)
         return {
             **result.model_dump(),
             "source": "text",

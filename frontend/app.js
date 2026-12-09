@@ -57,10 +57,14 @@ function getOrCreateBridgeToken() {
 const SESSION_ID = getOrCreateSessionId();
 const BRIDGE_TOKEN = getOrCreateBridgeToken();
 
+function getBridgeSessionToken() {
+  return BRIDGE_TOKEN || getOrCreateBridgeToken();
+}
+
 function apiFetch(path, options = {}) {
   const headers = new Headers(options.headers || {});
   headers.set("X-Session-ID", SESSION_ID);
-  headers.set("X-Bridge-Token", BRIDGE_TOKEN);
+  headers.set("X-Bridge-Token", getBridgeSessionToken());
   return fetch(`${API_BASE}${path}`, {
     ...options,
     headers,

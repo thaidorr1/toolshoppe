@@ -65,8 +65,8 @@ query ProductOfferV2($listType: Int, $keyword: String, $sortType: Int, $page: In
 """
 
 BATCH_CUSTOM_LINK_MUTATION = """
-mutation batchCustomLink($linkParams: [CustomLinkParam!]!, $sourceCaller: SourceCaller) {
-  batchCustomLink(linkParams: $linkParams, sourceCaller: $sourceCaller) {
+mutation batchCustomLink($linkParams: [CustomLinkParam!]!) {
+  batchCustomLink(linkParams: $linkParams) {
     shortLink
     longLink
     failCode
@@ -75,8 +75,8 @@ mutation batchCustomLink($linkParams: [CustomLinkParam!]!, $sourceCaller: Source
 """
 
 GENERATE_SHORT_LINK_MUTATION = """
-mutation GenerateShortLink($originUrl: String!, $subIds: [String!]) {
-  generateShortLink(input: {originUrl: $originUrl, subIds: $subIds}) {
+mutation generateShortLink($input: ShortLinkInput!) {
+  generateShortLink(input: $input) {
     shortLink
   }
 }
@@ -729,6 +729,86 @@ def _parse_web_api_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _normalize_shopee_url_key(url: str) -> str:
+    """Normalize any Shopee product URL to a canonical key for reliable shortlink mapping."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    m_prod = re.search(r"/product/(\d+)/(\d+)", raw)
+    if m_prod:
+        return f"https://shopee.vn/product/{m_prod.group(1)}/{m_prod.group(2)}"
+    m_dash = re.search(r"-i\.(\d+)\.(\d+)", raw)
+    if m_dash:
+        return f"https://shopee.vn/product/{m_dash.group(1)}/{m_dash.group(2)}"
+    return raw.split("?")[0].rstrip("/").lower()
+
+
+def _parse_bridge_shortlink_response(
+    raw_payload: Any,
+    input_urls: list[str],
+) -> tuple[list[str], list[str]]:
+    """Map raw Extension Bridge shortlink response (list[dict], dict, or list[str]) by both URL and index."""
+    shortlinks = [""] * len(input_urls)
+    errors = [""] * len(input_urls)
+    norm_inputs = [_normalize_shopee_url_key(u) for u in input_urls]
+
+    if isinstance(raw_payload, dict):
+        norm_map: dict[str, str] = {}
+        for k, v in raw_payload.items():
+            nk = _normalize_shopee_url_key(str(k))
+            val_str = str(v or "").strip()
+            if nk and val_str:
+                norm_map[nk] = val_str
+        for i, nk in enumerate(norm_inputs):
+            cand = norm_map.get(nk) or str(raw_payload.get(input_urls[i]) or "").strip()
+            if "s.shopee.vn/" in cand:
+                shortlinks[i] = cand
+        return shortlinks, errors
+
+    if not isinstance(raw_payload, list):
+        return shortlinks, errors
+
+    # Pass 1: match by normalized original_url when entries are dicts
+    by_norm_url: dict[str, tuple[str, str]] = {}
+    for pos, entry in enumerate(raw_payload):
+        if isinstance(entry, dict):
+            orig = str(entry.get("original_url") or entry.get("originUrl") or entry.get("url") or "").strip()
+            sl = str(entry.get("short_link") or entry.get("shortLink") or "").strip()
+            err = str(entry.get("error") or "").strip()
+            if orig:
+                by_norm_url[_normalize_shopee_url_key(orig)] = (sl, err)
+            idx_raw = entry.get("index", pos)
+            try:
+                idx = int(idx_raw)
+            except (TypeError, ValueError):
+                idx = pos
+            if 0 <= idx < len(input_urls):
+                if "s.shopee.vn/" in sl:
+                    shortlinks[idx] = sl
+                    errors[idx] = ""
+                elif err and not shortlinks[idx]:
+                    errors[idx] = err
+        elif isinstance(entry, str):
+            sl = entry.strip()
+            if pos < len(input_urls) and "s.shopee.vn/" in sl:
+                shortlinks[pos] = sl
+
+    # Pass 2: fill any unmatched slots by normalized URL lookup
+    for i, nk in enumerate(norm_inputs):
+        if shortlinks[i] or not nk:
+            continue
+        matched = by_norm_url.get(nk)
+        if matched:
+            sl, err = matched
+            if "s.shopee.vn/" in sl:
+                shortlinks[i] = sl
+                errors[i] = ""
+            elif err and not errors[i]:
+                errors[i] = err
+
+    return shortlinks, errors
+
+
 def _extract_shortlinks_from_obj(obj: Any) -> list[str]:
     found: list[str] = []
     if isinstance(obj, str):
@@ -793,6 +873,8 @@ def _format_shopee_error(status_code: int, payload: Any, text: str = "") -> str:
 class ShopeeAffiliateClient:
     """Async client calling Shopee Affiliate internal API via curl_cffi + Cookie (or Open API / Mock Mode)."""
 
+    SEARCH_CACHE_TTL_SECONDS = 5 * 60.0  # 5 minutes
+
     def __init__(self) -> None:
         self.app_id = settings.SHOPEE_APP_ID.strip()
         self.app_secret = settings.SHOPEE_APP_SECRET.strip()
@@ -802,7 +884,38 @@ class ShopeeAffiliateClient:
         self.cookie_store_path: Path = settings.cookie_store_path
         self._store_lock = threading.Lock()
         self._cookies: dict[str, dict[str, Any]] = {}
+        self._search_cache: dict[tuple[str, str, bool], tuple[float, list[dict[str, Any]]]] = {}
+        self.last_shortlink_errors: dict[str, str] = {}
         self._load_cookie_store()
+
+    def get_cached_search(
+        self,
+        keyword: str,
+        sort_by: str = "default",
+        mall_only: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        key = (" ".join(str(keyword or "").strip().lower().split()), str(sort_by or "default").strip().lower(), bool(mall_only))
+        entry = self._search_cache.get(key)
+        if not entry:
+            return None
+        expires_at, items = entry
+        if time.monotonic() >= expires_at:
+            self._search_cache.pop(key, None)
+            return None
+        return list(items)
+
+    def set_cached_search(
+        self,
+        keyword: str,
+        items: list[dict[str, Any]],
+        sort_by: str = "default",
+        mall_only: bool = False,
+    ) -> None:
+        norm_kw = " ".join(str(keyword or "").strip().lower().split())
+        if not norm_kw or not items:
+            return
+        key = (norm_kw, str(sort_by or "default").strip().lower(), bool(mall_only))
+        self._search_cache[key] = (time.monotonic() + self.SEARCH_CACHE_TTL_SECONDS, list(items))
 
     # ------------------------------------------------------------------
     # Persistent Cookie Store (data/session_cookies.json)
@@ -1155,7 +1268,10 @@ class ShopeeAffiliateClient:
             if re.sub(r"[^a-zA-Z0-9_-]", "", part).strip()
         ][:5]
         cleaned_sub = ",".join(sub_ids)
-        adv_link_params = {f"subId{i + 1}": val for i, val in enumerate(sub_ids)}
+        adv_link_params = {
+            f"subId{i + 1}": (sub_ids[i] if i < len(sub_ids) else "")
+            for i in range(5)
+        }
 
         if self.use_open_api:
             async def _open_api_one(url: str) -> str:
@@ -1174,24 +1290,39 @@ class ShopeeAffiliateClient:
             fb = self._find_fallback_cookie()
             effective_cookie = fb[1] if fb else ""
 
-        # If Extension Bridge is connected for this token and caller has no personal cookie, use Bridge directly
-        if not own_cookie and bridge_online:
+        # Priority 1: Always route through the user's live Chrome Extension Bridge when online
+        # (avoids stale/expired personal cookie blocking Bridge & uses real browser session + anti-bot signatures)
+        if bridge_online:
+            logger.info(
+                "[ExportExcel] Routing shortlinks to session_token=%s, count=%d",
+                bridge_token or "default",
+                len(clean_urls),
+            )
             try:
-                bridge_links = await extension_bridge.request_shortlinks(
+                raw_bridge_payload = await extension_bridge.request_shortlinks(
                     clean_urls,
                     sub_id=cleaned_sub,
                     token=bridge_token,
                 )
-                normalized = [
-                    str(bridge_links[i] if i < len(bridge_links) else "").strip()
-                    for i in range(len(clean_urls))
-                ]
+                print(f"[SHORTLINK_RAW_BRIDGE] {raw_bridge_payload}", flush=True)
+                normalized, bridge_errors = _parse_bridge_shortlink_response(raw_bridge_payload, clean_urls)
+                if not hasattr(self, "last_shortlink_errors"):
+                    self.last_shortlink_errors: dict[str, str] = {}
+                for orig_u, err_msg in zip(clean_urls, bridge_errors):
+                    nk = _normalize_shopee_url_key(orig_u)
+                    if err_msg:
+                        self.last_shortlink_errors[nk] = err_msg
+                    elif nk in self.last_shortlink_errors:
+                        self.last_shortlink_errors.pop(nk, None)
+                converted_count = sum(1 for x in normalized if "s.shopee.vn/" in x)
                 print(
                     f"[SHOPEE_DEBUG] source=extension_bridge_shortlink token={bridge_token or 'default'} input={len(clean_urls)} "
-                    f"converted={sum(1 for x in normalized if 's.shopee.vn/' in x)}",
+                    f"converted={converted_count}",
                     flush=True,
                 )
-                if any("s.shopee.vn/" in x for x in normalized) or not effective_cookie:
+                if converted_count == len(clean_urls) or not effective_cookie:
+                    return normalized
+                if converted_count > 0:
                     return normalized
             except Exception as bridge_exc:
                 logger.warning("Extension Bridge shortlink conversion failed (%s); trying cookie fallback.", bridge_exc)
@@ -1211,7 +1342,7 @@ class ShopeeAffiliateClient:
         )
 
         all_converted: list[str] = []
-        max_per_batch = 5  # Shopee batchCustomLink accepts at most 5 links per request (5 + 1)
+        max_per_batch = 10  # Batch 10 links per request for high throughput
 
         async with AsyncSession(impersonate=CURL_IMPERSONATE, timeout=REQUEST_TIMEOUT_SECONDS) as session:
             for start_idx in range(0, len(clean_urls), max_per_batch):
@@ -1231,7 +1362,6 @@ class ShopeeAffiliateClient:
                     "query": BATCH_CUSTOM_LINK_MUTATION,
                     "variables": {
                         "linkParams": link_params,
-                        "sourceCaller": "CUSTOM_LINK_CALLER",
                     },
                 }
                 try:
@@ -1284,9 +1414,9 @@ class ShopeeAffiliateClient:
                             fallback_links.append(chunk_links[idx])
                             continue
                         single_payload = {
-                            "operationName": "GenerateShortLink",
+                            "operationName": "generateShortLink",
                             "query": GENERATE_SHORT_LINK_MUTATION,
-                            "variables": {"originUrl": orig_url, "subIds": sub_ids},
+                            "variables": {"input": {"originUrl": orig_url, "subIds": sub_ids}},
                         }
                         try:
                             s_resp = await session.post(
@@ -1322,12 +1452,14 @@ class ShopeeAffiliateClient:
         if missing_indices and extension_bridge.is_connected(bridge_token):
             try:
                 missing_urls = [clean_urls[i] for i in missing_indices]
-                bridge_filled = await extension_bridge.request_shortlinks(
+                raw_filled = await extension_bridge.request_shortlinks(
                     missing_urls,
                     sub_id=cleaned_sub,
                     token=bridge_token,
                 )
-                for idx_pos, sl in zip(missing_indices, bridge_filled):
+                print(f"[SHORTLINK_RAW_BRIDGE] {raw_filled}", flush=True)
+                filled_links, _ = _parse_bridge_shortlink_response(raw_filled, missing_urls)
+                for idx_pos, sl in zip(missing_indices, filled_links):
                     sl_clean = str(sl or "").strip()
                     if "s.shopee.vn/" in sl_clean:
                         all_converted[idx_pos] = sl_clean
@@ -1386,9 +1518,15 @@ class ShopeeAffiliateClient:
         urls: list[str],
         sub_id: str = "",
         session_id: str | None = None,
+        bridge_token: str | None = None,
     ) -> list[str]:
         """Alias for generate_short_links."""
-        return await self.generate_short_links(urls=urls, sub_id=sub_id, session_id=session_id)
+        return await self.generate_short_links(
+            urls=urls,
+            sub_id=sub_id,
+            session_id=session_id,
+            bridge_token=bridge_token,
+        )
 
     # ------------------------------------------------------------------
     # Normalization, Open API, Mock Mode & Public Search Entrypoints
@@ -1587,7 +1725,7 @@ class ShopeeAffiliateClient:
         if self.use_open_api:
             data = await self._post_graphql_open_api(
                 GENERATE_SHORT_LINK_MUTATION,
-                {"originUrl": cleaned_url, "subIds": clean_sub_ids},
+                {"input": {"originUrl": cleaned_url, "subIds": clean_sub_ids}},
             )
             short_link = (data.get("generateShortLink") or {}).get("shortLink")
             if not short_link:
@@ -1608,11 +1746,14 @@ class ShopeeAffiliateClient:
     async def search_keywords_grouped(
         self,
         keywords: list[str],
-        limit_per_keyword: int = 20,
+        limit_per_keyword: int = 50,
         session_id: str | None = None,
         bridge_token: str | None = None,
+        sort_by: str = "default",
+        mall_only: bool = False,
+        force_refresh: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Search up to 3 keywords via isolated Chrome Extension bridge (or Open API / Mock Mode)."""
+        """Search up to 3 keywords via isolated Chrome Extension bridge (with 5-min TTL cache)."""
         unique_keywords: list[str] = []
         seen_kw: set[str] = set()
         for kw in keywords:
@@ -1625,17 +1766,41 @@ class ShopeeAffiliateClient:
         if not unique_keywords:
             return {}
 
+        result_map: dict[str, list[dict[str, Any]]] = {}
+        missing_keywords: list[str] = []
+
+        for kw in unique_keywords:
+            if not force_refresh:
+                cached = self.get_cached_search(kw, sort_by=sort_by, mall_only=mall_only)
+                if cached is not None:
+                    result_map[kw] = cached
+                    continue
+            missing_keywords.append(kw)
+
+        if not missing_keywords:
+            return result_map
+
         if self.mock_mode or self.use_open_api:
             batches = await asyncio.gather(
-                *(self.search_products(kw, limit=limit_per_keyword, session_id=session_id) for kw in unique_keywords)
+                *(self.search_products(kw, limit=limit_per_keyword, session_id=session_id) for kw in missing_keywords)
             )
-            return dict(zip(unique_keywords, batches))
+            fetched = dict(zip(missing_keywords, batches))
+        else:
+            fetched = await self._search_keywords_via_bridge(
+                keywords=missing_keywords,
+                limit_per_keyword=limit_per_keyword,
+                bridge_token=bridge_token,
+            )
 
-        return await self._search_keywords_via_bridge(
-            keywords=unique_keywords,
-            limit_per_keyword=limit_per_keyword,
-            bridge_token=bridge_token,
-        )
+        for kw in missing_keywords:
+            items = fetched.get(kw, [])
+            if mall_only:
+                items = [it for it in items if "mall" in str(it.get("shopType") or "").lower()]
+            if items:
+                self.set_cached_search(kw, items, sort_by=sort_by, mall_only=mall_only)
+            result_map[kw] = items
+
+        return result_map
 
     @staticmethod
     def merge_and_rank_products(

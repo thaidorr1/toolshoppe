@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import io
+import logging
 import re
 import time
 import traceback
@@ -32,12 +33,13 @@ from backend.services.shopee_client import (
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
+logger = logging.getLogger(__name__)
 
-CACHE_TTL_SECONDS = 20 * 60.0  # 20 minutes
+CACHE_TTL_SECONDS = 5 * 60.0  # 5 minutes In-Memory TTL Cache
 RATE_LIMIT_SECONDS = 4.0  # Minimum 4 seconds between non-cached live searches per IP/session
-_KEYWORD_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_KEYWORD_CACHE: dict[tuple[str, str, bool], tuple[float, list[dict[str, Any]]]] = {}
 _EXTRACTION_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_SEARCH_RESULT_CACHE: dict[tuple[str, bool, bool], tuple[float, dict[str, Any]]] = {}
+_SEARCH_RESULT_CACHE: dict[tuple[str, bool, bool, str, bool], tuple[float, dict[str, Any]]] = {}
 _LAST_LIVE_SEARCH_AT: dict[str, float] = {}
 
 app = FastAPI(
@@ -146,8 +148,16 @@ def _get_cached_search_result(
     keyword_norm: str,
     ai_expand: bool,
     strict_match: bool = True,
+    sort_by: str = "default",
+    mall_only: bool = False,
 ) -> dict[str, Any] | None:
-    key = (keyword_norm, bool(ai_expand), bool(strict_match))
+    key = (
+        keyword_norm,
+        bool(ai_expand),
+        bool(strict_match),
+        str(sort_by or "default").strip().lower(),
+        bool(mall_only),
+    )
     entry = _SEARCH_RESULT_CACHE.get(key)
     if not entry:
         return None
@@ -163,10 +173,19 @@ def _set_cached_search_result(
     ai_expand: bool,
     strict_match: bool,
     payload: dict[str, Any],
+    sort_by: str = "default",
+    mall_only: bool = False,
 ) -> None:
     if not keyword_norm or not payload.get("products"):
         return
-    _SEARCH_RESULT_CACHE[(keyword_norm, bool(ai_expand), bool(strict_match))] = (
+    key = (
+        keyword_norm,
+        bool(ai_expand),
+        bool(strict_match),
+        str(sort_by or "default").strip().lower(),
+        bool(mall_only),
+    )
+    _SEARCH_RESULT_CACHE[key] = (
         time.monotonic() + CACHE_TTL_SECONDS,
         payload,
     )
@@ -176,8 +195,12 @@ def _normalize_cache_key(text: str) -> str:
     return " ".join(text.strip().lower().split())
 
 
-def _get_cached_keyword(keyword: str) -> list[dict[str, Any]] | None:
-    key = _normalize_cache_key(keyword)
+def _get_cached_keyword(
+    keyword: str,
+    sort_by: str = "default",
+    mall_only: bool = False,
+) -> list[dict[str, Any]] | None:
+    key = (_normalize_cache_key(keyword), str(sort_by or "default").strip().lower(), bool(mall_only))
     entry = _KEYWORD_CACHE.get(key)
     if not entry:
         return None
@@ -188,10 +211,15 @@ def _get_cached_keyword(keyword: str) -> list[dict[str, Any]] | None:
     return items
 
 
-def _set_cached_keyword(keyword: str, items: list[dict[str, Any]]) -> None:
+def _set_cached_keyword(
+    keyword: str,
+    items: list[dict[str, Any]],
+    sort_by: str = "default",
+    mall_only: bool = False,
+) -> None:
     if not items:
         return
-    key = _normalize_cache_key(keyword)
+    key = (_normalize_cache_key(keyword), str(sort_by or "default").strip().lower(), bool(mall_only))
     _KEYWORD_CACHE[key] = (time.monotonic() + CACHE_TTL_SECONDS, items)
 
 
@@ -236,11 +264,12 @@ async def health_check(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/bridge/poll")
-async def bridge_poll(request: Request) -> dict[str, Any]:
-    """Long-poll endpoint called by the Chrome Extension to fetch queued tasks for its Session Token."""
+async def bridge_poll(request: Request, wait: float = 12.0) -> dict[str, Any]:
+    """Instant-wakeup long-poll endpoint called by the Chrome Extension (default wait=12s)."""
     _verify_bridge_secret(request)
     bridge_token = _get_bridge_token(request)
-    task = await extension_bridge.poll_next_task(token=bridge_token, timeout=10.0)
+    wait_sec = max(1.0, min(25.0, float(wait or 12.0)))
+    task = await extension_bridge.poll_next_task(token=bridge_token, timeout=wait_sec)
     return {"task": task, "token": bridge_token}
 
 
@@ -302,6 +331,8 @@ async def search_high_commission(
     product_name: str | None = Form(None),
     expand_keywords: bool = Form(True),
     strict_match: bool = Form(True),
+    sort_by: str = Form("default"),
+    mall_only: bool = Form(False),
     force_refresh: bool = Form(False),
 ) -> dict[str, Any]:
     """Extract Shopee search keywords from image/URL/text and find highest-commission offers."""
@@ -310,6 +341,7 @@ async def search_high_commission(
     started_at = time.monotonic()
     image_bytes: bytes | None = None
     mime_type: str | None = None
+    norm_sort_by = (sort_by or "default").strip().lower()
 
     if image is not None and image.filename:
         image_bytes = await image.read()
@@ -331,7 +363,13 @@ async def search_high_commission(
         search_cache_norm = _normalize_cache_key(raw_ref)
         extract_cache_key = f"{'url' if cleaned_url else 'text'}|{'1' if expand_keywords else '0'}|{search_cache_norm}"
         if not force_refresh and search_cache_norm:
-            cached_full = _get_cached_search_result(search_cache_norm, expand_keywords, strict_match)
+            cached_full = _get_cached_search_result(
+                search_cache_norm,
+                expand_keywords,
+                strict_match,
+                sort_by=norm_sort_by,
+                mall_only=mall_only,
+            )
             if cached_full is not None:
                 return {
                     **cached_full,
@@ -384,7 +422,7 @@ async def search_high_commission(
 
     for kw in used_keywords:
         if not force_refresh:
-            cached = _get_cached_keyword(kw)
+            cached = _get_cached_keyword(kw, sort_by=norm_sort_by, mall_only=mall_only)
             if cached is not None:
                 cached_batches.append(cached)
                 cache_hits += 1
@@ -400,10 +438,13 @@ async def search_high_commission(
                 limit_per_keyword=50,
                 session_id=session_id,
                 bridge_token=bridge_token,
+                sort_by=norm_sort_by,
+                mall_only=mall_only,
+                force_refresh=force_refresh,
             )
             for kw in missing_keywords:
                 items = grouped.get(kw, [])
-                _set_cached_keyword(kw, items)
+                _set_cached_keyword(kw, items, sort_by=norm_sort_by, mall_only=mall_only)
                 fetched_batches.append(items)
         except ShopeeNotLoggedInError as exc:
             raise HTTPException(
@@ -422,6 +463,10 @@ async def search_high_commission(
         reference_keywords=used_keywords,
         strict_match=strict_match,
     )
+    if mall_only:
+        products = [p for p in products if "mall" in str(p.get("shopType") or "").lower()]
+    if norm_sort_by != "default":
+        products = _sort_products_for_excel(products, norm_sort_by)
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
 
     response_payload = {
@@ -443,7 +488,14 @@ async def search_high_commission(
         "products": products,
     }
     if search_cache_norm and products:
-        _set_cached_search_result(search_cache_norm, expand_keywords, strict_match, response_payload)
+        _set_cached_search_result(
+            search_cache_norm,
+            expand_keywords,
+            strict_match,
+            response_payload,
+            sort_by=norm_sort_by,
+            mall_only=mall_only,
+        )
     return response_payload
 
 
@@ -795,13 +847,15 @@ def _build_grouped_cart_excel_bytes(
             )
             sales_val = int(row_item.get("sales") or 0)
             aff_link = str(row_item.get("_aff_short_link") or "").strip()
+            aff_err = str(row_item.get("_aff_short_error") or "").strip()
             origin_url = str(row_item.get("_origin_url") or _to_clean_shopee_product_url(row_item)).strip()
             has_valid_shortlink = _is_shopee_shortlink(aff_link)
-            col_k_value = (
-                aff_link
-                if has_valid_shortlink
-                else "⚠️ Chưa rút gọn được (Bật Extension Bridge hoặc nạp Cookie)"
-            )
+            if has_valid_shortlink:
+                col_k_value = aff_link
+            elif aff_err:
+                col_k_value = f"⚠️ Chưa rút gọn được ({aff_err})"
+            else:
+                col_k_value = "⚠️ Chưa rút gọn được (Bật Extension Bridge hoặc nạp Cookie)"
 
             row_vals = [
                 item_idx,
@@ -948,11 +1002,23 @@ async def export_top6_excel(payload: ExportExcelRequest, request: Request) -> St
                 convert_indices.append(idx)
 
         if urls_to_convert:
+            logger.info(
+                "[ExportExcel] Routing shortlinks to session_token=%s, count=%d, bridge_online=%s",
+                bridge_token,
+                len(urls_to_convert),
+                extension_bridge.is_connected(bridge_token),
+            )
+            print(
+                f"[ExportExcel] Routing shortlinks to session_token={bridge_token}, count={len(urls_to_convert)}, "
+                f"bridge_online={extension_bridge.is_connected(bridge_token)}",
+                flush=True,
+            )
             try:
-                converted = await shopee_client.generate_short_links(
+                converted = await shopee_client.convert_to_affiliate_links(
                     urls_to_convert,
                     sub_id=(payload.sub_id or "").strip(),
                     session_id=session_id,
+                    retries=1,
                     bridge_token=bridge_token,
                 )
                 for pos, short_url in zip(convert_indices, converted):
@@ -1010,76 +1076,117 @@ async def export_cart_excel(payload: ExportCartExcelRequest, request: Request) -
 
     groups: list[dict[str, Any]] = []
 
-    for prod_idx, prod in enumerate(payload.products, start=1):
-        origin_name = str(prod.get("productName") or f"Sản phẩm {prod_idx}").strip()
-        group_rows: list[dict[str, Any]] = []
-
-        if link_mode == "multi_subid":
+    if link_mode == "multi_subid":
+        # Build all group rows first, then resolve shortlinks concurrently (Semaphore(4)) grouped by sub_tag
+        sub_tag_tasks: list[tuple[str, str, dict[str, Any]]] = []
+        for prod_idx, prod in enumerate(payload.products, start=1):
+            origin_name = str(prod.get("productName") or f"Sản phẩm {prod_idx}").strip()
             origin_url = _to_clean_shopee_product_url(prod)
+            group_rows: list[dict[str, Any]] = []
             for link_idx in range(1, links_per_product + 1):
                 sub_tag = f"{base_sub_id}_{link_idx}" if base_sub_id else f"sp{prod_idx}_link{link_idx}"
-                aff_link = ""
+                row_copy = dict(prod)
+                row_copy["_origin_url"] = origin_url
+                row_copy["_aff_short_link"] = ""
+                row_copy["_sub_id_label"] = f"SubID: {sub_tag}"
+                group_rows.append(row_copy)
                 if can_shorten and origin_url:
+                    sub_tag_tasks.append((sub_tag, origin_url, row_copy))
+            groups.append({"origin_name": origin_name, "rows": group_rows})
+
+        if sub_tag_tasks:
+            sem_sub = asyncio.Semaphore(4)
+
+            async def _resolve_sub_tag(sub_tag: str, orig_url: str, row_ref: dict[str, Any]) -> None:
+                async with sem_sub:
                     converted = await shopee_client.convert_to_affiliate_links(
-                        [origin_url],
+                        [orig_url],
                         sub_id=sub_tag,
                         session_id=session_id,
                         retries=1,
                         bridge_token=bridge_token,
                     )
                     if converted and _is_shopee_shortlink(converted[0]):
-                        aff_link = converted[0]
-                row_copy = dict(prod)
-                row_copy["_origin_url"] = origin_url
-                row_copy["_aff_short_link"] = aff_link
-                row_copy["_sub_id_label"] = f"SubID: {sub_tag}"
+                        row_ref["_aff_short_link"] = converted[0]
+                    else:
+                        err_map = getattr(shopee_client, "last_shortlink_errors", {}) or {}
+                        row_ref["_aff_short_error"] = err_map.get(orig_url, "")
+
+            await asyncio.gather(*(_resolve_sub_tag(st, u, r) for st, u, r in sub_tag_tasks))
+    else:
+        # Mode: top_shops — 1) Find top N shops for ALL cart products in parallel (Semaphore(4))
+        sem_shops = asyncio.Semaphore(4)
+
+        async def _find_shops_for_prod(prod_item: dict[str, Any]) -> list[dict[str, Any]]:
+            async with sem_shops:
+                return await shopee_client.find_top_commission_shops_for_product(
+                    prod_item,
+                    top_n=links_per_product,
+                    session_id=session_id,
+                    bridge_token=bridge_token,
+                )
+
+        all_top_shops: list[list[dict[str, Any]]] = await asyncio.gather(
+            *(_find_shops_for_prod(prod) for prod in payload.products)
+        )
+
+        # 2) Build group rows and collect ALL URLs across ALL blocks into ONE single deduplicated batch
+        unique_urls_to_convert: list[str] = []
+        seen_convert_urls: set[str] = set()
+        pending_row_refs: list[tuple[dict[str, Any], str]] = []
+
+        for prod_idx, (prod, top_shops) in enumerate(zip(payload.products, all_top_shops), start=1):
+            origin_name = str(prod.get("productName") or f"Sản phẩm {prod_idx}").strip()
+            group_rows = []
+            for s_item in top_shops:
+                clean_url = _to_clean_shopee_product_url(s_item)
+                raw_offer = str(s_item.get("offerLink") or "").strip()
+                row_copy = dict(s_item)
+                row_copy["_origin_url"] = clean_url
+                if not base_sub_id and _is_shopee_shortlink(raw_offer):
+                    row_copy["_aff_short_link"] = raw_offer
+                else:
+                    row_copy["_aff_short_link"] = ""
+                    if can_shorten and clean_url:
+                        pending_row_refs.append((row_copy, clean_url))
+                        if clean_url not in seen_convert_urls:
+                            seen_convert_urls.add(clean_url)
+                            unique_urls_to_convert.append(clean_url)
                 group_rows.append(row_copy)
-        else:
-            # Mode: top_shops — find top N highest-commission shops selling the same/similar product
-            top_shops = await shopee_client.find_top_commission_shops_for_product(
-                prod,
-                top_n=links_per_product,
+            groups.append({"origin_name": origin_name, "rows": group_rows})
+
+        # 3) Call convert_to_affiliate_links ONCE for the entire cart (Extension batches 10 links/request)
+        if unique_urls_to_convert:
+            logger.info(
+                "[ExportCartExcel] Single-pass shortlinks to session_token=%s, unique_count=%d, bridge_online=%s",
+                bridge_token,
+                len(unique_urls_to_convert),
+                extension_bridge.is_connected(bridge_token),
+            )
+            print(
+                f"[ExportCartExcel] Single-pass shortlinks to session_token={bridge_token}, "
+                f"unique_count={len(unique_urls_to_convert)}, bridge_online={extension_bridge.is_connected(bridge_token)}",
+                flush=True,
+            )
+            converted_all = await shopee_client.convert_to_affiliate_links(
+                unique_urls_to_convert,
+                sub_id=base_sub_id,
                 session_id=session_id,
+                retries=1,
                 bridge_token=bridge_token,
             )
-            clean_urls = [_to_clean_shopee_product_url(s) for s in top_shops]
-            resolved_shortlinks = [""] * len(top_shops)
-
-            if can_shorten:
-                urls_to_convert: list[str] = []
-                convert_indices: list[int] = []
-                for idx, s_item in enumerate(top_shops):
-                    raw_offer = str(s_item.get("offerLink") or "").strip()
-                    if not base_sub_id and _is_shopee_shortlink(raw_offer):
-                        resolved_shortlinks[idx] = raw_offer
-                    elif clean_urls[idx]:
-                        urls_to_convert.append(clean_urls[idx])
-                        convert_indices.append(idx)
-
-                if urls_to_convert:
-                    converted = await shopee_client.convert_to_affiliate_links(
-                        urls_to_convert,
-                        sub_id=base_sub_id,
-                        session_id=session_id,
-                        retries=1,
-                        bridge_token=bridge_token,
-                    )
-                    for pos, short_url in zip(convert_indices, converted):
-                        if _is_shopee_shortlink(short_url):
-                            resolved_shortlinks[pos] = short_url
-
-            for idx, s_item in enumerate(top_shops):
-                row_copy = dict(s_item)
-                row_copy["_origin_url"] = clean_urls[idx]
-                row_copy["_aff_short_link"] = resolved_shortlinks[idx]
-                group_rows.append(row_copy)
-
-        groups.append(
-            {
-                "origin_name": origin_name,
-                "rows": group_rows,
+            url_to_shortlink = {
+                orig_u: sl
+                for orig_u, sl in zip(unique_urls_to_convert, converted_all)
+                if _is_shopee_shortlink(sl)
             }
-        )
+            err_map = getattr(shopee_client, "last_shortlink_errors", {}) or {}
+            for row_ref, clean_url in pending_row_refs:
+                resolved_sl = url_to_shortlink.get(clean_url, "")
+                if resolved_sl:
+                    row_ref["_aff_short_link"] = resolved_sl
+                else:
+                    row_ref["_aff_short_error"] = err_map.get(clean_url, "")
 
     if download_format == "zip_per_product":
         zip_buf = io.BytesIO()

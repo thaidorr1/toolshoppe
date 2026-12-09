@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-HEARTBEAT_TTL_SECONDS = 15.0
-POLL_TIMEOUT_SECONDS = 10.0
+HEARTBEAT_TTL_SECONDS = 25.0
+POLL_TIMEOUT_SECONDS = 12.0
 TASK_TIMEOUT_SECONDS = 30.0
 SHORTLINK_TIMEOUT_SECONDS = 45.0
 DEFAULT_BRIDGE_TOKEN = "default"
@@ -29,16 +30,32 @@ class ExtensionBridgeOfflineError(RuntimeError):
 @dataclass
 class _ChannelState:
     last_heartbeat: float | None = None
-    queue: asyncio.Queue[dict[str, Any]] | None = None
-    queue_loop: asyncio.AbstractEventLoop | None = None
+    tasks: deque[dict[str, Any]] = field(default_factory=deque)
+    notify_event: asyncio.Event | None = None
+    event_loop: asyncio.AbstractEventLoop | None = None
     pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
 
-    def get_queue(self) -> asyncio.Queue[dict[str, Any]]:
+    def get_event(self) -> asyncio.Event:
         loop = asyncio.get_running_loop()
-        if self.queue is None or self.queue_loop is not loop:
-            self.queue = asyncio.Queue()
-            self.queue_loop = loop
-        return self.queue
+        if self.notify_event is None or self.event_loop is not loop:
+            self.notify_event = asyncio.Event()
+            self.event_loop = loop
+            if self.tasks:
+                self.notify_event.set()
+        return self.notify_event
+
+    def enqueue_task(self, task: dict[str, Any]) -> None:
+        self.tasks.append(task)
+        self.get_event().set()
+
+    def pop_task_nowait(self) -> dict[str, Any] | None:
+        if not self.tasks:
+            return None
+        task = self.tasks.popleft()
+        ev = self.get_event()
+        if not self.tasks:
+            ev.clear()
+        return task
 
 
 class ExtensionBridge:
@@ -87,17 +104,41 @@ class ExtensionBridge:
         token: str | None = None,
         timeout: float = POLL_TIMEOUT_SECONDS,
     ) -> dict[str, Any] | None:
-        """Long-poll for the next queued task belonging strictly to `token`."""
+        """Instant-wakeup long-poll using per-session asyncio.Event (< 50ms latency when a task arrives)."""
         _, ch = self._get_channel(token)
         ch.last_heartbeat = time.monotonic()
-        queue = ch.get_queue()
-        try:
-            task = await asyncio.wait_for(queue.get(), timeout=timeout)
-            ch.last_heartbeat = time.monotonic()
-            return task
-        except asyncio.TimeoutError:
-            ch.last_heartbeat = time.monotonic()
-            return None
+
+        immediate = ch.pop_task_nowait()
+        if immediate is not None:
+            return immediate
+
+        wait_budget = max(0.5, min(25.0, float(timeout or POLL_TIMEOUT_SECONDS)))
+        deadline = time.monotonic() + wait_budget
+
+        while True:
+            ev = ch.get_event()
+            ev.clear()
+            # Re-check after clear() to prevent any lost wakeup race
+            ready = ch.pop_task_nowait()
+            if ready is not None:
+                ch.last_heartbeat = time.monotonic()
+                return ready
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                ch.last_heartbeat = time.monotonic()
+                return None
+
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                ch.last_heartbeat = time.monotonic()
+                return None
+
+            ready = ch.pop_task_nowait()
+            if ready is not None:
+                ch.last_heartbeat = time.monotonic()
+                return ready
 
     def submit_result(
         self,
@@ -127,11 +168,11 @@ class ExtensionBridge:
     async def request_search(
         self,
         keywords: list[str],
-        limit: int = 20,
+        limit: int = 50,
         timeout: float = TASK_TIMEOUT_SECONDS,
         token: str | None = None,
     ) -> Any:
-        """Enqueue a keyword search for this user's Chrome Extension and await its JSON response."""
+        """Enqueue a keyword search for this user's Chrome Extension and wake its long-poll immediately."""
         key, ch = self._get_channel(token)
         if not self.is_connected(key):
             raise ExtensionBridgeOfflineError(
@@ -141,12 +182,11 @@ class ExtensionBridge:
             )
 
         loop = asyncio.get_running_loop()
-        queue = ch.get_queue()
         task_id = uuid.uuid4().hex
         fut: asyncio.Future[Any] = loop.create_future()
         ch.pending[task_id] = fut
 
-        await queue.put(
+        ch.enqueue_task(
             {
                 "task_id": task_id,
                 "command": "search",
@@ -172,7 +212,7 @@ class ExtensionBridge:
         timeout: float = SHORTLINK_TIMEOUT_SECONDS,
         token: str | None = None,
     ) -> list[str]:
-        """Enqueue a batch short-link conversion task for this user's Chrome Extension."""
+        """Enqueue a batch short-link conversion task and wake the Extension long-poll immediately."""
         key, ch = self._get_channel(token)
         if not self.is_connected(key):
             raise ExtensionBridgeOfflineError(
@@ -180,12 +220,11 @@ class ExtensionBridge:
             )
 
         loop = asyncio.get_running_loop()
-        queue = ch.get_queue()
         task_id = uuid.uuid4().hex
         fut: asyncio.Future[Any] = loop.create_future()
         ch.pending[task_id] = fut
 
-        await queue.put(
+        ch.enqueue_task(
             {
                 "task_id": task_id,
                 "command": "generate_shortlinks",
@@ -195,8 +234,7 @@ class ExtensionBridge:
         )
 
         try:
-            res = await asyncio.wait_for(fut, timeout=timeout)
-            return list(res) if isinstance(res, list) else []
+            return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError as exc:
             raise TimeoutError(
                 "Chrome Extension cầu nối không phản hồi tạo link rút gọn sau 45 giây."
